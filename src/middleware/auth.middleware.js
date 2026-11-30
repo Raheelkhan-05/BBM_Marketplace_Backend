@@ -5,11 +5,7 @@ import { getTeamContext } from "../services/team.service.js";
 
 const AUTH_JWT_SECRET = process.env.AUTH_JWT_SECRET;
 
-// A salesperson may only reach these. Everything else is refused, whatever the UI does.
-// /api/sales-chat is the enquiry group chat (read tracking, people, messages, files): the controller itself only
-// lets participants of a thread in.
 const SALES_ALLOWED = [/^\/api\/auth\/me$/, /^\/api\/sales(\/|$)/, /^\/api\/sales-chat(\/|$)/, /^\/api\/geo(\/|$)/];
-// Read-only (GET) access to the team roster, same view a regular member gets.
 const SALES_READONLY = [/^\/api\/team$/];
 
 const pathOf = (req) => String(req.originalUrl || req.url || "").split("?")[0].replace(/\/+$/, "");
@@ -20,7 +16,7 @@ const salesAllowed = (req) => {
 };
 
 async function isSalesperson(actorId) {
-  const ctx = await getTeamContext(actorId); // cached (15s), already warmed by applyTeamContext
+  const ctx = await getTeamContext(actorId);
   return ctx.isMember && ctx.role === "salesperson";
 }
 
@@ -46,15 +42,21 @@ export async function requireAuth(req, res, next) {
     return res.status(401).json({ success: false, message: "Invalid or expired session." });
   }
 
-  const actorId = user.id; // captured BEFORE applyTeamContext swaps req.user.id to the company id
+  const actorId = user.id;
   req.user = user;
   req.token = token;
 
   try {
-    const [{ data: profile }] = await Promise.all([
+    const [{ data: profile, error: profileErr }] = await Promise.all([
       supabaseAdmin.from("profiles").select("id").eq("id", actorId).is("deleted_at", null).maybeSingle(),
       applyTeamContext(req, res),
     ]);
+    // A failed query is NOT "this session is invalid". Answering 401 here made a brief DB/network
+    // blip log people out. Only a clean "no such profile" is a 401.
+    if (profileErr) {
+      console.error("[requireAuth] profile lookup failed:", profileErr.message);
+      return res.status(503).json({ success: false, message: "Couldn't verify your session. Please try again." });
+    }
     if (!profile) return res.status(401).json({ success: false, message: "Invalid or expired session." });
     if (res.headersSent) return;
 
@@ -83,7 +85,6 @@ export async function optionalAuth(req, res, next) {
 
   try {
     await applyTeamContext(req, res);
-    // A salesperson never browses the marketplace as the company: treat them as a guest here.
     if (await isSalesperson(actorId)) { req.user = null; req.actor = undefined; }
   } catch (err) {
     console.error("[optionalAuth] team context failed:", err?.message || err);

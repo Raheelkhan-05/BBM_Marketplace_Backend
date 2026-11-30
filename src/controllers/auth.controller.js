@@ -44,8 +44,13 @@ export async function getMe(req, res) {
     .is("deleted_at", null)
     .maybeSingle();
 
-  if (error || !profile) {
-    console.log("[getMe] rejecting — error:", error?.message, "profile:", profile);
+  // A query ERROR is transient (503, client retries and stays logged in).
+  // Only a clean "no such profile" means the session is really out of date.
+  if (error) {
+    console.error("[getMe] profile query failed:", error.message);
+    return res.status(503).json({ success: false, message: "Couldn't load your account. Please try again." });
+  }
+  if (!profile) {
     return res.status(401).json({ success: false, message: "Session out of date — please log in again." });
   }
 
