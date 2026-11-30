@@ -32,6 +32,28 @@ function parseIntSafe(v, fallback) {
     return Number.isFinite(n) ? n : fallback;
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isTransientDbError = (e) =>
+    /connection pool|timed out|timeout|fetch failed|ECONNRESET|temporarily/i.test(String(e?.message || e || ""));
+
+// Retries only transient connection/timeouts, with short jittered backoff.
+async function rpcWithRetry(fn, args, tries = 3) {
+    let last;
+    for (let i = 0; i < tries; i++) {
+        const res = await supabaseAdmin.rpc(fn, args);
+        if (!res.error || !isTransientDbError(res.error)) return res;
+        last = res;
+        if (i < tries - 1) await sleep(120 * 2 ** i + Math.random() * 80);
+    }
+    return last;
+}
+
+// Logged-out visitors all get identical results, so identical requests share one
+// database call (8 s cache + de-duplication of simultaneous requests).
+const GUEST_TTL_MS = 8000;
+const guestFeedCache = new Map();    // key -> { t, body }
+const guestFeedInflight = new Map(); // key -> Promise
+
 // A generic product with >= this many visible variants is collapsed into one group card.
 const GROUP_THRESHOLD = Math.max(0, parseIntSafe(process.env.CATALOG_GROUP_THRESHOLD, 6));
 
@@ -339,7 +361,6 @@ async function getPinnedFeed(req, res, { categoryId, q, sort, destPincode, destS
 // product picked yet. categoryId omitted = browse everything.
 // GET /api/catalog/brand-items-feed?categoryId=&q=&sort=&limit=&offset=
 export async function getBrandItemsFeed(req, res) {
-    // console.log("[catalog-debug]", { actor: req.actor?.id, user: req.user?.id, team: req.team?.companyId, route: req.originalUrl });
     const { categoryId = "", q = "", sort = "relevance", destPincode, destState } = req.query;
     const limit = parseIntSafe(req.query.limit, 24);
     const offset = parseIntSafe(req.query.offset, 0);
@@ -362,8 +383,9 @@ export async function getBrandItemsFeed(req, res) {
         return res.status(400).json({ success: false, message: "Invalid group." });
     }
     const groupId = groupRaw || null;
+    const buyerId = req.user?.id || null;
 
-    const { data, error } = await supabaseAdmin.rpc("catalog_browse_feed", {
+    const rpcArgs = {
         p_subcategory_id: uuidOrNull(req.query.subcategoryId),
         p_category_id: categoryId || null,
         p_q: q,
@@ -371,7 +393,7 @@ export async function getBrandItemsFeed(req, res) {
         p_limit: limit,
         p_offset: offset,
         p_seller_id: req.sellerProfileId || null,
-        p_buyer_id: req.user?.id || null,
+        p_buyer_id: buyerId,
         p_followed_only: followedOnly,
         p_shop_slug: shop,
         p_dest_pincode: destPincode || null,
@@ -379,14 +401,41 @@ export async function getBrandItemsFeed(req, res) {
         p_group_threshold: groupId ? 0 : GROUP_THRESHOLD,
         p_generic_product_id: groupId,
         ...(brands.length ? { p_brand_names: brands } : {}),
-    });
+    };
 
+    let result;
+    if (!buyerId) {
+        const key = JSON.stringify(rpcArgs);
+        const hit = guestFeedCache.get(key);
+        if (hit && Date.now() - hit.t < GUEST_TTL_MS) return res.json(hit.body);
+
+        let p = guestFeedInflight.get(key);
+        if (!p) {
+            p = rpcWithRetry("catalog_browse_feed", rpcArgs).finally(() => guestFeedInflight.delete(key));
+            guestFeedInflight.set(key, p);
+        }
+        result = await p;
+        if (!result.error) {
+            if (guestFeedCache.size >= 200) guestFeedCache.clear();
+            guestFeedCache.set(key, { t: Date.now(), body: { success: true, ...result.data } });
+        }
+    } else {
+        result = await rpcWithRetry("catalog_browse_feed", rpcArgs);
+    }
+
+    const { data, error } = result;
     if (error) {
         console.error("[catalog] getBrandItemsFeed failed:", error.message);
+        // Transient overload: 503 tells the app to retry instead of treating it as "no more products".
+        if (isTransientDbError(error)) {
+            res.set("Retry-After", "2");
+            return res.status(503).json({ success: false, message: "Busy right now. Please try again." });
+        }
         return res.status(500).json({ success: false, message: "Couldn't load products right now." });
     }
+
     const items = await attachPriceTrends({
-        buyerId: req.user?.id,
+        buyerId,
         scope: shop ? `shop:${shop}` : "",
         items: data?.items,
     });
@@ -682,6 +731,8 @@ function isRowOutOfStock(it) {
 // Reusable: call this from any endpoint that returns feed-shaped rows
 // (e.g. catalog-search/products-merged). Never throws: a cosmetic feature
 // must not be able to break the feed.
+const TREND_TIMEOUT_MS = 1200;
+
 export async function attachPriceTrends({ buyerId, scope = "", items }) {
     try {
         if (!buyerId || !Array.isArray(items) || !items.length) return items;
@@ -693,9 +744,15 @@ export async function attachPriceTrends({ buyerId, scope = "", items }) {
         }
         if (!obs.length) return items.map((it) => (it.row_type === "group" ? it : { ...it, price_trend: null }));
 
-        const { data, error } = await supabaseAdmin.rpc("catalog_record_price_trend", {
+        // Cosmetic feature: never let it delay or break the feed.
+        const timeout = new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), TREND_TIMEOUT_MS));
+        const call = supabaseAdmin.rpc("catalog_record_price_trend", {
             p_buyer_id: buyerId, p_scope: scope, p_obs: obs,
         });
+        const out = await Promise.race([call, timeout]);
+        if (out?.timedOut) return items;
+
+        const { data, error } = out;
         if (error) {
             console.error("[catalog] attachPriceTrends failed:", error.message);
             return items;
