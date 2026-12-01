@@ -1,5 +1,6 @@
 import * as ads from "../services/ads.service.js";
 import { collectFiles, validateAndUpload } from "../services/bannerImages.service.js";
+import { supabaseAdmin } from "../config/supabase.js";
 
 const fail = (res, e, label) => {
     if (e instanceof ads.AdError) {
@@ -10,11 +11,32 @@ const fail = (res, e, label) => {
 };
 const wrap = (label, fn) => async (req, res) => { try { await fn(req, res); } catch (e) { fail(res, e, label); } };
 
-/* public */
+// Adds shop_logo_url to each live ad (one query for all advertisers).
+async function attachShopLogos(live) {
+    const lists = Array.isArray(live)
+        ? [live]
+        : Object.values(live || {}).filter(Array.isArray);
+    const all = lists.flat();
+    const slugs = [...new Set(all.map((a) => a?.shop_slug).filter(Boolean))];
+    if (!slugs.length) return live;
+
+    const { data, error } = await supabaseAdmin
+        .from("seller_profiles")
+        .select("shop_slug, logo_url")
+        .in("shop_slug", slugs);
+    if (error) {
+        console.error("[ads] logo lookup failed:", error.message); // ads still show, with the initial letter
+        return live;
+    }
+    const bySlug = new Map((data || []).map((r) => [r.shop_slug, r.logo_url || null]));
+    for (const a of all) a.shop_logo_url = bySlug.get(a.shop_slug) ?? null;
+    return live;
+}
+
 export const getLive = wrap("live", async (req, res) => {
     const keys = req.query.keys ? String(req.query.keys).split(",").slice(0, 20) : null;
     res.set("Cache-Control", "public, max-age=15");
-    res.json({ success: true, ads: await ads.liveNow(keys) });
+    res.json({ success: true, ads: await attachShopLogos(await ads.liveNow(keys)) });
 });
 
 /* seller */
