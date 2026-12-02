@@ -14,6 +14,10 @@
 // NO product yet). A cold call can get its product ONCE later (PATCH /:id/product); a quotation needs a product.
 // Product: an enquiry may be created with a product tagged from the company catalog (product_submission_id);
 // once set it is never editable afterwards.
+//
+// City: the effective city of a thread is computed in SQL (public.eff_city): the GST city of the customer first,
+// then the customer's manual city, then the city typed on the enquiry (rfq_enquiries.customer_city).
+// The list can be filtered by one or many cities (?cities=surat|rajkot|__none) using the eff_city_key column.
 
 import { randomUUID } from "node:crypto";
 import { supabase } from "../config/supabase.js";
@@ -29,6 +33,7 @@ import { resolveGstin, addOne } from "./sellerCustomers.controller.js";
 import { saveContactsForCustomer } from "../services/sellerCustomerContact.service.js";
 import { parseContact, parseContactList } from "../services/customerContacts.service.js";
 import { cleanMentions, afterMessage } from "../services/salesChat.service.js";
+import { cleanCity, cityKey } from "../services/cityName.js";
 
 import { syncThreadViews } from "../services/salesThreadSync.service.js";
 
@@ -105,6 +110,17 @@ const NOTE_MAX = 4000;
 const REMINDER_MAX_MS = 366 * 24 * 60 * 60 * 1000;
 const REMINDER_TZ = "Asia/Kolkata";
 
+// City filter: "|" separated city names, "__none" = enquiries without any city.
+const NO_CITY = "__none";
+const MAX_CITY_FILTER = 25;
+
+function parseCityFilter(raw) {
+    const parts = String(raw || "").split("|").map((s) => s.trim()).filter(Boolean);
+    const none = parts.includes(NO_CITY);
+    const keys = [...new Set(parts.filter((p) => p !== NO_CITY).map(cityKey).filter(Boolean))].slice(0, MAX_CITY_FILTER);
+    return { keys, none };
+}
+
 const remText = (iso) =>
     new Date(iso).toLocaleString("en-IN", {
         timeZone: REMINDER_TZ,
@@ -126,6 +142,8 @@ const dtoOf = (row, extra) => ({
     reminderAt: row.reminder_at || null,
     kind: row.sales_kind || "enquiry",
     hasProduct: !!row.product_name,
+    // eff_city is only selected by the list query; other reads fall back to the city typed on the enquiry.
+    city: row.eff_city ?? row.customer_city ?? null,
 });
 
 const SUB_SELECT =
@@ -170,26 +188,31 @@ async function notify(ownerId, actorId, enquiryId) {
     ping([ownerId], { enquiryId });                              // company Save page
 }
 
-// The company name as the GST records / customer list know it.
-async function canonicalCustomerName({
+// The company as the GST records / customer list know it: { name, city }.
+// A customer already in the list answers from the list (no GST lookup); otherwise the GST records are asked.
+async function canonicalCustomer({
     sellerId,
     ownerId,
     gstin,
 }) {
-    if (!gstin || !GSTIN_RE.test(gstin)) return "";
+    const out = { name: "", city: "" };
+    if (!gstin || !GSTIN_RE.test(gstin)) return out;
 
     try {
         if (sellerId) {
             const { data } = await supabase
                 .from("seller_customers")
-                .select("business_name")
+                .select("business_name, city")
                 .eq("seller_id", sellerId)
                 .eq("gstin", gstin)
                 .limit(1)
                 .maybeSingle();
 
             if (data?.business_name) {
-                return String(data.business_name).slice(0, 160);
+                return {
+                    name: String(data.business_name).slice(0, 160),
+                    city: cleanCity(data.city),
+                };
             }
         }
 
@@ -199,7 +222,8 @@ async function canonicalCustomerName({
             (r?.state === "registered" || r?.state === "unregistered") &&
             r.name
         ) {
-            return String(r.name).slice(0, 160);
+            out.name = String(r.name).slice(0, 160);
+            out.city = cleanCity(r.addr?.city);
         }
     } catch (e) {
         console.error(
@@ -208,7 +232,7 @@ async function canonicalCustomerName({
         );
     }
 
-    return "";
+    return out;
 }
 
 // Adds the quoted customer to the salesperson's customer list.
@@ -503,6 +527,7 @@ export async function listThreads(req, res) {
         const status = STATUS_FILTERS.includes(req.query.status) ? req.query.status : "";
         const heat = [...HEATS, "none"].includes(req.query.heat) ? req.query.heat : "";
         const heatStatus = ["open", "won", "lost", "reminder", "cold"].includes(status) ? status : "";
+        const cityF = parseCityFilter(req.query.cities);
 
         const { unread, shared } = await liveState(actorId, ownerId);
         const unreadIds = status === "unread" ? [...unread.keys()].slice(0, UNREAD_IDS_MAX).sort() : [];
@@ -510,7 +535,7 @@ export async function listThreads(req, res) {
         const ver = await getVer(`sa:${actorId}`);
 
         const body = await cached(
-            `stl:${actorId}:${ver}:${hashKey([q, status, heat, limit, offset, unreadIds.join(","), shared.join(",")])}`,
+            `stl:${actorId}:${ver}:${hashKey([q, status, heat, limit, offset, unreadIds.join(","), shared.join(","), cityF.keys.join("|"), cityF.none])}`,
             45,
             async () => {
                 // my own threads + the ones I was added to
@@ -523,7 +548,8 @@ export async function listThreads(req, res) {
 
                 const count = () => scoped(supabase.from("rfq_enquiries").select("id", { count: "exact", head: true }));
 
-                let query = scoped(supabase.from("rfq_enquiries").select("*", { count: "exact" }));
+                // eff_city is a SQL computed column (GST city > customer's manual city > city typed on the enquiry)
+                let query = scoped(supabase.from("rfq_enquiries").select("*, eff_city", { count: "exact" }));
 
                 if (status === "open") query = query.neq("status", "closed");
                 else if (status === "won") query = query.eq("status", "closed").eq("sales_outcome", "won");
@@ -535,18 +561,27 @@ export async function listThreads(req, res) {
                 if (heat === "none") query = query.is("sales_heat", null);
                 else if (heat) query = query.eq("sales_heat", heat);
 
+                // city filter: one or many exact cities, optionally together with "no city set"
+                if (cityF.keys.length && cityF.none) {
+                    query = query.or(`eff_city_key.in.(${cityF.keys.map((k) => `"${k}"`).join(",")}),eff_city_key.is.null`);
+                } else if (cityF.keys.length) {
+                    query = query.in("eff_city_key", cityF.keys);
+                } else if (cityF.none) {
+                    query = query.is("eff_city_key", null);
+                }
+
                 if (q) {
                     let cityGst = "";
                     if (sellerId) {
                         const { data: hit, error: cErr } = await supabase
                             .from("seller_customers").select("gstin")
-                            .eq("seller_id", sellerId).ilike("city", `%${q}%`).not("gstin", "is", null).limit(300);
+                            .eq("seller_id", sellerId).or(`city.ilike.%${q}%,manual_city.ilike.%${q}%`).not("gstin", "is", null).limit(300);
                         if (cErr) throw cErr;
                         const g = [...new Set((hit || []).map((h) => h.gstin).filter((x) => GSTIN_RE.test(x)))];
                         if (g.length) cityGst = `,customer_gstin.in.(${g.join(",")})`;
                     }
                     // a second .or() is AND-ed with the scope .or() above
-                    query = query.or(`product_name.ilike.%${q}%,customer_name.ilike.%${q}%,customer_gstin.ilike.%${q}%${cityGst}`);
+                    query = query.or(`product_name.ilike.%${q}%,customer_name.ilike.%${q}%,customer_gstin.ilike.%${q}%,customer_city.ilike.%${q}%${cityGst}`);
                 }
 
                 query = (status === "reminder"
@@ -574,15 +609,6 @@ export async function listThreads(req, res) {
                 const rows = list.data || [];
                 const qCount = new Map();
 
-                const cityBy = new Map();
-                const gsts = [...new Set(rows.map((r) => r.customer_gstin).filter(Boolean))];
-                if (sellerId && gsts.length) {
-                    const { data: cs, error: csErr } = await supabase
-                        .from("seller_customers").select("gstin, city").eq("seller_id", sellerId).in("gstin", gsts);
-                    if (csErr) throw csErr;
-                    for (const c of cs || []) if (c.city) cityBy.set(c.gstin, c.city);
-                }
-
                 if (rows.length) {
                     const { data: qs, error: qErr } = await supabase
                         .from("sales_quotes").select("enquiry_id").in("enquiry_id", rows.map((r) => r.id));
@@ -592,7 +618,6 @@ export async function listThreads(req, res) {
 
                 const items = rows.map((r) => ({
                     ...dtoOf(r, { quotesCount: qCount.get(r.id) || 0 }),
-                    city: cityBy.get(r.customer_gstin) || null,
                     shared: String(r.created_by_actor_id) !== String(actorId),   // a colleague's thread I was added to
                 }));
 
@@ -625,6 +650,37 @@ export async function listThreads(req, res) {
         if (body.counts) out.counts = { ...body.counts, unread: unread.size };
 
         res.json(out);
+    } catch (e) {
+        oops(res, e);
+    }
+}
+
+// ---- GET /sales/threads/cities ---------------------------------------------------------------------------
+// Distinct cities (with enquiry counts) across my own + shared threads, for the city filter.
+export async function listThreadCities(req, res) {
+    try {
+        res.set("Cache-Control", "no-store");
+        const { actorId, ownerId } = getSalesActor(req);
+        const shared = await sharedIdsOf(actorId, ownerId);
+        const ver = await getVer(`sa:${actorId}`);
+
+        const body = await cached(
+            `stcity:${actorId}:${ver}:${hashKey([shared.join(",")])}`,
+            20,
+            async () => {
+                const { data, error } = await supabase.rpc("sales_thread_cities", {
+                    p_actor: actorId, p_owner: ownerId, p_shared: shared,
+                });
+                if (error) throw error;
+                const rows = data || [];
+                return {
+                    success: true,
+                    cities: rows.filter((r) => r.n_city).map((r) => ({ name: r.n_city, count: Number(r.n_count) || 0 })),
+                    none: Number(rows.find((r) => !r.n_city)?.n_count) || 0,
+                };
+            },
+        );
+        res.json(body);
     } catch (e) {
         oops(res, e);
     }
@@ -942,6 +998,13 @@ export async function createThread(req, res) {
             );
         }
 
+        // City typed by the salesperson (used until the GST records provide one; the GST city then replaces it).
+        const rawCity = str(b.customerCity, 80);
+        let city = cleanCity(rawCity);
+        if (rawCity && city.length < 2) {
+            return fail(res, 400, "Enter a valid city name.");
+        }
+
         let contacts = [];
 
         if (Array.isArray(b.contacts) && b.contacts.length) {
@@ -1007,14 +1070,17 @@ export async function createThread(req, res) {
         }
 
         if (gstin) {
-            const official = await canonicalCustomerName({
+            const official = await canonicalCustomer({
                 sellerId,
                 ownerId,
                 gstin,
             });
 
-            if (official) {
-                customerName = official;
+            if (official.name) {
+                customerName = official.name;
+            }
+            if (official.city) {
+                city = official.city;   // GST records override the typed city
             }
         }
 
@@ -1050,6 +1116,7 @@ export async function createThread(req, res) {
 
                 customer_name: customerName || null,
                 customer_gstin: gstin || null,
+                customer_city: city || null,
                 customer_phone: phone,
                 customer_email: email,
                 customer_contacts: contacts,
@@ -1286,6 +1353,21 @@ export async function updateThread(req, res) {
             patch.customer_gstin = g || null;
         }
 
+        // undefined = city not touched; null = cleared; string = typed city
+        let manualCity;
+
+        if ("customerCity" in b) {
+            const raw = str(b.customerCity, 80);
+            const c = cleanCity(raw);
+
+            if (raw && c.length < 2) {
+                return fail(res, 400, "Enter a valid city name.");
+            }
+
+            manualCity = c || null;
+            patch.customer_city = manualCity;
+        }
+
         let newContacts = null;
 
         if ("contacts" in b) {
@@ -1339,19 +1421,22 @@ export async function updateThread(req, res) {
             return fail(res, 400, "Nothing to update.");
         }
 
-        // A new GST number: use the official registered company name.
+        // A new GST number: use the official registered company name and the GST city.
         if (
             patch.customer_gstin &&
             patch.customer_gstin !== row.customer_gstin
         ) {
-            const official = await canonicalCustomerName({
+            const official = await canonicalCustomer({
                 sellerId,
                 ownerId,
                 gstin: patch.customer_gstin,
             });
 
-            if (official) {
-                patch.customer_name = official;
+            if (official.name) {
+                patch.customer_name = official.name;
+            }
+            if (official.city) {
+                patch.customer_city = official.city;
             }
         }
 
@@ -1404,6 +1489,14 @@ export async function updateThread(req, res) {
                     gstin: data.customer_gstin,
                     contacts: newContacts,
                 })
+            ).catch(() => { });
+        }
+
+        // Keep the customer's own manual city in step (best effort; the GST city still wins when present).
+        if (manualCity !== undefined && data.customer_gstin && sellerId) {
+            Promise.resolve(
+                supabase.from("seller_customers").update({ manual_city: manualCity })
+                    .eq("seller_id", sellerId).eq("gstin", data.customer_gstin)
             ).catch(() => { });
         }
 

@@ -6,7 +6,7 @@ import { authWriteLimiter } from "../middleware/rateLimiter.js";
 import salesActivityLogger from "../middleware/salesActivityLogger.js";
 import {
     getSummary, listMyCustomers, lookupCustomer, addCustomer,
-    addCustomerContact, updateCustomerContact, deleteCustomerContact,
+    addCustomerContact, updateCustomerContact, deleteCustomerContact, setCustomerCity,
 } from "../controllers/sales.controller.js";
 import { listSalesEnquiries, createSalesEnquiry, updateSalesEnquiry, closeSalesEnquiry } from "../controllers/salesEnquiries.controller.js";
 import { gstAddress } from "../controllers/orderBook.controller.js";
@@ -20,6 +20,9 @@ router.get("/summary", getSummary);
 router.get("/customers", listMyCustomers);
 router.post("/customers/lookup", lookupCustomer);
 router.post("/customers", authWriteLimiter, addCustomer);
+
+// Manual city for a customer whose GST records have none (the GST city always wins when present).
+router.patch("/customers/:id/city", authWriteLimiter, setCustomerCity);
 
 // Several contacts per customer (name optional; a mobile number or an email is required).
 router.post("/customers/:id/contacts", authWriteLimiter, addCustomerContact);

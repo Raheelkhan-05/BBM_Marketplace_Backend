@@ -1,9 +1,12 @@
 // Salesperson endpoints. Everything is scoped to customers assigned to the signed-in salesperson.
 // Credit and company revenue are deliberately never selected here.
+// City: seller_customers.city comes from the GST records; manual_city is what the salesperson typed.
+// The GST city always wins; the manual city is used only until the GST records provide one.
 import { supabase } from "../config/supabase.js";
 import { logActivity } from "../services/team.service.js";
 import { pingCustomersChanged } from "../services/salesSync.service.js";
 import { isUuid } from "../services/rfqValidation.js";
+import { cleanCity } from "../services/cityName.js";
 import { resolveGstin, findExisting, addOne, backfillAddresses } from "./sellerCustomers.controller.js";
 import {
     loadContacts, contactDto, parseContact, parseContactList, saveContact, updateContact, deleteContact, addressText, MAX_CONTACTS,
@@ -12,16 +15,18 @@ import {
 const safeSearch = (q) => String(q || "").replace(/[%_,()\\*]/g, " ").trim().slice(0, 80);
 const NOT_READY = { success: true, sellerReady: false, items: [], total: 0, hasMore: false, counts: { all: 0, active: 0, invited: 0 } };
 
-const COLS = "id, customer_user_id, gstin, business_name, location, created_at, address, city, state, pincode";
+const COLS = "id, customer_user_id, gstin, business_name, location, created_at, address, city, state, pincode, manual_city";
 
 // Old single-contact fields (contactName / phone / email) = the PRIMARY contact, so older screens keep working.
 function toDto(r, stat, contacts = []) {
     const list = contacts.map(contactDto);
     const p = list[0] || null;
+    const gstCity = cleanCity(r.city);
     return {
         id: r.id, userId: r.customer_user_id || null, status: r.customer_user_id ? "active" : "invited",
         name: r.business_name, gstin: r.gstin || null, location: r.location || null,
-        address: r.address || null, city: r.city || null, state: r.state || null, pincode: r.pincode || null,
+        address: r.address || null, city: gstCity || cleanCity(r.manual_city) || null, cityFromGst: !!gstCity,
+        state: r.state || null, pincode: r.pincode || null,
         addressLine: addressText(r) || null,
         addedAt: r.created_at,
         contacts: list,
@@ -58,7 +63,7 @@ export async function listMyCustomers(req, res) {
             const { data: hit } = await supabase.from("seller_customer_contacts").select("customer_id")
                 .eq("seller_id", sellerId).or(`name.ilike.%${q}%,phone.ilike.%${q}%,email.ilike.%${q}%`).limit(300);
             const ids = [...new Set((hit || []).map((h) => h.customer_id))];
-            query = query.or(`business_name.ilike.%${q}%,gstin.ilike.%${q}%${ids.length ? `,id.in.(${ids.join(",")})` : ""}`);
+            query = query.or(`business_name.ilike.%${q}%,gstin.ilike.%${q}%,city.ilike.%${q}%,manual_city.ilike.%${q}%${ids.length ? `,id.in.(${ids.join(",")})` : ""}`);
         }
         const { data, count, error } = await query
             .order("created_at", { ascending: false }).order("id", { ascending: true })
@@ -133,6 +138,7 @@ export async function lookupCustomer(req, res) {
         }
         res.json({
             success: true, state: r.state, gstin: r.gstin, name: r.name || null, location: r.location || null,
+            city: cleanCity(r.addr?.city) || null,
             addressLine: r.addr ? addressText({ ...r.addr, location: r.location }) || null : null,
             existing: !!existing, existingMine: !!existing && existing.assigned_to === actorId, message: r.message || null,
         });
@@ -144,7 +150,7 @@ export async function lookupCustomer(req, res) {
 
 const hasText = (c) => ["name", "phone", "email"].some((k) => String(c?.[k] || "").trim());
 
-// POST /api/sales/customers { gstin, contacts: [{ name?, phone?, email? }] }   (old form { name, phone, email } still works)
+// POST /api/sales/customers { gstin, city?, contacts: [{ name?, phone?, email? }] }   (old form { name, phone, email } still works)
 export async function addCustomer(req, res) {
     try {
         const { sellerId, companyId, actorId, teamId } = req.sales;
@@ -154,6 +160,10 @@ export async function addCustomer(req, res) {
         const parsed = parseContactList(raw.filter(hasText));
         if (parsed.error) return res.status(400).json({ success: false, message: parsed.error });
         if (!parsed.list.length) return res.status(400).json({ success: false, message: "Add at least one contact with a mobile number or an email." });
+
+        const rawCity = String(req.body?.city || "").trim();
+        const manualCity = cleanCity(rawCity);
+        if (rawCity && manualCity.length < 2) return res.status(400).json({ success: false, message: "Enter a valid city name." });
 
         const out = await addOne(sellerId, companyId, req.body?.gstin, "gst", {
             assigned_to: actorId, assigned_by: actorId, assigned_kind: "self", assigned_at: new Date().toISOString(),
@@ -166,6 +176,15 @@ export async function addCustomer(req, res) {
                 success: false,
                 message: out.assignedTo === actorId ? "You've already added this customer." : "This business is already in your company's customer list.",
             });
+        }
+
+        // The typed city is kept separately; the GST city (seller_customers.city) always takes priority over it.
+        if (manualCity && out.gstin) {
+            try {
+                const { error: cErr } = await supabase.from("seller_customers").update({ manual_city: manualCity })
+                    .eq("seller_id", sellerId).eq("gstin", out.gstin);
+                if (cErr) throw cErr;
+            } catch (e) { console.error("[sales] manual city save failed:", e?.message || e); }
         }
 
         await pingCustomersChanged(companyId, [actorId]);
@@ -190,7 +209,7 @@ async function ownCustomer(req, res) {
     if (!sellerId) { res.status(409).json({ success: false, message: "Your company isn't set up to sell yet." }); return null; }
     const id = req.params.id;
     if (!isUuid(id)) { res.status(404).json({ success: false, message: "Customer not found." }); return null; }
-    const { data, error } = await supabase.from("seller_customers").select("id")
+    const { data, error } = await supabase.from("seller_customers").select("id, city")
         .eq("id", id).eq("seller_id", sellerId).eq("assigned_to", actorId).maybeSingle();
     if (error) throw error;
     if (!data) { res.status(404).json({ success: false, message: "Customer not found." }); return null; }
@@ -199,6 +218,29 @@ async function ownCustomer(req, res) {
 
 const contactsOf = async (customerId) => ((await loadContacts([customerId])).get(customerId) || []).map(contactDto);
 const refreshed = (req) => Promise.resolve(pingCustomersChanged(req.sales.companyId, [req.sales.actorId])).catch(() => { /* best effort */ });
+
+// PATCH /api/sales/customers/:id/city { city }   ("" clears the manual city)
+export async function setCustomerCity(req, res) {
+    try {
+        const own = await ownCustomer(req, res); if (!own) return;
+        if (cleanCity(own.city)) {
+            return res.status(409).json({ success: false, message: "This city comes from the GST records and can't be changed." });
+        }
+        const raw = String(req.body?.city || "").trim();
+        const city = cleanCity(raw);
+        if (raw && city.length < 2) return res.status(400).json({ success: false, message: "Enter a valid city name." });
+
+        const { error } = await supabase.from("seller_customers").update({ manual_city: city || null })
+            .eq("id", own.id).eq("seller_id", req.sales.sellerId);
+        if (error) throw error;
+
+        refreshed(req);
+        res.json({ success: true, city: city || null, message: city ? "City saved." : "City removed." });
+    } catch (e) {
+        console.error("[sales] set city failed:", e?.message || e);
+        res.status(500).json({ success: false, message: "Couldn't save the city. Try again." });
+    }
+}
 
 // POST /api/sales/customers/:id/contacts { name?, phone?, email?, makePrimary? }
 export async function addCustomerContact(req, res) {

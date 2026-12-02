@@ -5,7 +5,7 @@ import { authWriteLimiter } from "../middleware/rateLimiter.js";
 import { loadSalesperson } from "../services/salespersonCopy.service.js";
 import { cached } from "../services/cache.service.js";
 import {
-    listThreads, createThread, getThread, updateThread, setThreadStatus, setReminder, setThreadProduct,
+    listThreads, listThreadCities, createThread, getThread, updateThread, setThreadStatus, setReminder, setThreadProduct,
     signAttachment, addEntry, listQuoteProducts, listCatalogProducts, sendQuote, resendQuote, unreadSummary,
     setThreadHeat,
 } from "../controllers/salesThreads.controller.js";
@@ -38,6 +38,7 @@ router.post("/", authWriteLimiter, createThread);
 // These must stay above "/:id" so they are never read as a thread id.
 router.get("/products", listCatalogProducts);
 router.get("/unread-count", unreadSummary);
+router.get("/cities", listThreadCities);
 
 router.get("/:id", getThread);
 router.patch("/:id", authWriteLimiter, updateThread);
