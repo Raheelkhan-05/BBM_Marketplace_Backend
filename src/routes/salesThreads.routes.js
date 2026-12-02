@@ -9,6 +9,8 @@ import {
     signAttachment, addEntry, listQuoteProducts, listCatalogProducts, sendQuote, resendQuote, unreadSummary,
     setThreadHeat,
 } from "../controllers/salesThreads.controller.js";
+import { listCustomerHistory, duplicateGuard } from "../controllers/salesEnquiryHistory.controller.js";
+import { rememberCustomer, promoteManualCustomer } from "../controllers/salesCustomerMemory.controller.js";
 
 const router = Router();
 
@@ -33,15 +35,19 @@ router.use(async (req, res, next) => {
 });
 
 router.get("/", listThreads);
-router.post("/", authWriteLimiter, createThread);
+// rememberCustomer: saves the customer (+ contacts) in the background once the enquiry is created.
+// duplicateGuard: answers 409 { code: "duplicate" } when the customer already has this product in an open / recent enquiry.
+router.post("/", authWriteLimiter, rememberCustomer, duplicateGuard, createThread);
 
 // These must stay above "/:id" so they are never read as a thread id.
 router.get("/products", listCatalogProducts);
 router.get("/unread-count", unreadSummary);
 router.get("/cities", listThreadCities);
+router.get("/history", listCustomerHistory);
 
 router.get("/:id", getThread);
-router.patch("/:id", authWriteLimiter, updateThread);
+// promoteManualCustomer: a GST number added to an enquiry upgrades the customer that was saved without one.
+router.patch("/:id", authWriteLimiter, promoteManualCustomer, updateThread);
 router.patch("/:id/status", authWriteLimiter, setThreadStatus);
 router.patch("/:id/reminder", authWriteLimiter, setReminder);
 router.patch("/:id/product", authWriteLimiter, setThreadProduct);   // adds the product to a cold call (once)

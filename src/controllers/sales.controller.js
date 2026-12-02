@@ -2,11 +2,14 @@
 // Credit and company revenue are deliberately never selected here.
 // City: seller_customers.city comes from the GST records; manual_city is what the salesperson typed.
 // The GST city always wins; the manual city is used only until the GST records provide one.
+// enquiriesCount: how many of my enquiries exist for the customer (drives the "Past enquiries" toggle on the card).
+// Customers saved without a GST number (source "manual") are listed like any other customer (gstin is null).
 import { supabase } from "../config/supabase.js";
 import { logActivity } from "../services/team.service.js";
 import { pingCustomersChanged } from "../services/salesSync.service.js";
 import { isUuid } from "../services/rfqValidation.js";
 import { cleanCity } from "../services/cityName.js";
+import { enquiryCountsFor, countKey } from "../services/enquiryHistory.service.js";
 import { resolveGstin, findExisting, addOne, backfillAddresses } from "./sellerCustomers.controller.js";
 import {
     loadContacts, contactDto, parseContact, parseContactList, saveContact, updateContact, deleteContact, addressText, MAX_CONTACTS,
@@ -18,7 +21,7 @@ const NOT_READY = { success: true, sellerReady: false, items: [], total: 0, hasM
 const COLS = "id, customer_user_id, gstin, business_name, location, created_at, address, city, state, pincode, manual_city";
 
 // Old single-contact fields (contactName / phone / email) = the PRIMARY contact, so older screens keep working.
-function toDto(r, stat, contacts = []) {
+function toDto(r, stat, contacts = [], enquiriesCount = 0) {
     const list = contacts.map(contactDto);
     const p = list[0] || null;
     const gstCity = cleanCity(r.city);
@@ -32,6 +35,7 @@ function toDto(r, stat, contacts = []) {
         contacts: list,
         contactName: p?.name || null, phone: p?.phone || null, email: p?.email || null,
         ordersCount: Number(stat?.orders_count || 0), lastOrderAt: stat?.last_order_at || null,
+        enquiriesCount: Number(enquiriesCount) || 0,
     };
 }
 
@@ -71,15 +75,16 @@ export async function listMyCustomers(req, res) {
         if (error) throw error;
         const rows = data || [];
 
-        const [stats, contactMap] = await Promise.all([
+        const [stats, contactMap, enqCounts] = await Promise.all([
             statsFor(sellerId, rows.map((r) => r.customer_user_id).filter(Boolean)),
             loadContacts(rows.map((r) => r.id)),
+            enquiryCountsFor({ ownerId: companyId, actorId, customers: rows.map((r) => ({ gstin: r.gstin, name: r.business_name })) }),
         ]);
         backfillAddresses({ sellerId, companyId, rows, pingIds: [actorId] });
 
         const body = {
             success: true, sellerReady: true,
-            items: rows.map((r) => toDto(r, stats.get(r.customer_user_id), contactMap.get(r.id))),
+            items: rows.map((r) => toDto(r, stats.get(r.customer_user_id), contactMap.get(r.id), enqCounts.get(countKey({ gstin: r.gstin, name: r.business_name })) || 0)),
             total: count ?? rows.length, hasMore: offset + rows.length < (count ?? 0),
         };
         if (offset === 0) {
