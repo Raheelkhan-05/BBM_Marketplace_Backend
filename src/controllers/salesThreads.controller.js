@@ -2018,12 +2018,16 @@ function cleanAttachments(list, enquiryId) {
             return null;
         }
 
+        const w = Math.round(Number(a.width));
+        const h = Math.round(Number(a.height));
+
         out.push({
             path,
             name: str(a.name, 150) || "file",
             type: str(a.type, 100),
             size: Math.max(0, Math.min(Number(a.size) || 0, MAX_BYTES)),
             ...(Number(a.duration) > 0 ? { duration: Math.min(Math.round(Number(a.duration)), 900) } : {}),
+            ...(w > 0 && h > 0 && w <= 30000 && h <= 30000 ? { width: w, height: h } : {}),
         });
     }
 
