@@ -68,6 +68,8 @@ import {
 
 import { adminAdsRoutes } from "./ads.routes.js";
 
+import { adminExtRoutes } from "./extServices.routes.js";
+
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } })
 
@@ -142,6 +144,8 @@ router.post("/rfq/:id/reject", requireAuth, requireAdmin, authWriteLimiter, admi
 router.use("/catalog-bulk", adminCatalogDraftsRoutes);
 
 router.use("/ads", requireAuth, requireAdmin, adminAdsRoutes);
+
+router.use("/ext", requireAuth, requireAdmin, adminExtRoutes);
 
 router.get("/catalog-bulk/excel-template", requireAuth, requireAdmin, downloadFullCatalogTemplate);
 router.post("/catalog-bulk/excel-upload", requireAuth, requireAdmin, upload.single("file"), bulkUploadFullCatalog);

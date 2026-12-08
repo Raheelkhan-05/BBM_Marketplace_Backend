@@ -55,6 +55,8 @@ import impersonationRoutes from "./routes/impersonation.routes.js";
 import adminImpersonationRoutes from "./routes/adminImpersonation.routes.js";
 import orderTransportRoutes from "./routes/orderTransport.routes.js";
 import adsRoutes from "./routes/ads.routes.js";
+import extRoutes from "./routes/extServices.routes.js";
+import promoRoutes from "./routes/promo.routes.js";
 
 
 export function createApp() {
@@ -178,6 +180,9 @@ export function createApp() {
   app.use("/api/sales-monitor", salesMonitorRoutes);
   app.use("/api/sales-chat", salesChatRoutes);
   app.use("/api/ads", adsRoutes);
+  app.use("/api/ext", extRoutes);
+  app.use("/api/promo", promoRoutes);
+
 
   app.use((err, req, res, next) => {
     console.error(err);
