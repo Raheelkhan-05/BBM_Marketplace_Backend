@@ -363,7 +363,9 @@ async function pushToUser(userId, payload) {
             await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, JSON.stringify(payload), { TTL: 6 * 3600, urgency: "normal" });
             ok = true;
         } catch (e) {
-            if (e?.statusCode === 404 || e?.statusCode === 410) dead.push(s.id); else error = e?.message || "push failed";
+            console.error("[push] send failed:", e?.statusCode, e?.body || e?.message);
+            if (e?.statusCode === 404 || e?.statusCode === 410) dead.push(s.id);
+            else error = `${e?.statusCode || ""} ${String(e?.body || e?.message || "push failed").slice(0, 160)}`.trim();
         }
     }
     if (dead.length) await supabase.from("push_subscriptions").update({ disabled_at: new Date().toISOString() }).in("id", dead);
@@ -629,12 +631,12 @@ export async function adminTestPush({ adminId, title, body }) {
         for (const p of same || []) ids.add(p.id);
     }
 
-    let devices = 0;
+    let devices = 0; const reasons = [];
     for (const id of ids) {
         const r = await pushToUser(id, { title: `[TEST] ${clean(title, 50)}`, body: clean(body, 120), url: siteUrl("/") });
-        if (r.ok) devices += 1;
+        if (r.ok) devices += 1; else if (r.error) reasons.push(r.error);
     }
-    if (!devices) throw new ExtError(400, "No device is subscribed for your account or any account with your email. Open BBM, allow notifications, and try again.", "NO_DEVICE");
+    if (!devices) throw new ExtError(400, reasons.length ? `Push failed: ${reasons[0]}` : "No device is subscribed for your account or any account with your email. Open BBM, allow notifications, and try again.", "NO_DEVICE");
     return { sent: true, devices };
 }
 
