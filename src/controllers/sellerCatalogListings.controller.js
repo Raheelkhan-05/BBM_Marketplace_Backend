@@ -97,6 +97,7 @@ import {
 import { savePendingFromDraft } from "../services/gstAccess.service.js";
 import { SUBMISSION_LIST_COLUMNS, shapeListRow } from "./sellerCatalogListAll.controller.js";
 import { resolveCompanyIds } from "../services/team.service.js";
+import { parseCommission, isValidCommission, sumServicePercent } from "../../shared/marketingServices.js";
 import { resolveMarketingFields } from "../services/marketing.service.js";
 import { resolveEffectiveBasePrice } from "../../shared/customPricing.js";
 import { logProductImageEvent } from "../services/productImages.service.js";
@@ -114,7 +115,7 @@ const PRICE_BASES = ["per_unit", "per_pack", "per_master_pack"];
 const GROUP_FIELD_MAP = {
     delivery: ["dispatchPincode", "dispatchingLocations", "freightIncluded"],
     tax_legal: ["hsnCode", "gstPercent", "gstInclusive", "returnPolicyKey", "warrantyKey"],
-    commercial_terms: ["priceBasis", "marketingServices", "validityHours"],
+    commercial_terms: ["priceBasis", "marketingCommissionPercent", "validityHours"],
 };
 
 // Applies the seller's in-form buyer-access/pricing draft right after a
@@ -188,16 +189,16 @@ async function getSellerDispatchInfo(sellerId) {
 // three groups instead of only delivery.
 async function autoSaveSellerDefaults(sellerId, body) {
     for (const [groupType, keys] of Object.entries(GROUP_FIELD_MAP)) {
-        const data = Object.fromEntries(keys.map((k) => [k, body[k]]));
+        const data = Object.fromEntries(keys.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
         const hasValue = Object.values(data).some((v) => v !== "" && v != null && !(Array.isArray(v) && v.length === 0));
         if (!hasValue) continue;
         try {
             const { data: existingTpl } = await supabase
                 .from("seller_listing_templates")
-                .select("id").eq("seller_id", sellerId).eq("group_type", groupType).eq("is_default", true)
+                .select("id, data").eq("seller_id", sellerId).eq("group_type", groupType).eq("is_default", true)
                 .maybeSingle();
             if (existingTpl) {
-                await supabase.from("seller_listing_templates").update({ data }).eq("id", existingTpl.id);
+                await supabase.from("seller_listing_templates").update({ data: { ...(existingTpl.data || {}), ...data } }).eq("id", existingTpl.id);
             } else {
                 await supabase.from("seller_listing_templates").insert({ seller_id: sellerId, group_type: groupType, name: "Default", data, is_default: true });
             }
@@ -328,9 +329,21 @@ function liveClock(hours, nowMs = Date.now()) {
 // Not live yet: the DB trigger starts the clock when admin approves.
 const PENDING_CLOCK = { valid_from: null, expires_at: null, expired_at: null };
 
+
+// New clients send marketingCommissionPercent. Old drafts / staged payloads / cached clients
+// only have marketingServices: convert those to a percent. Result: a valid number or null.
+function normalizeCommissionInput(body) {
+    const raw = body.marketingCommissionPercent;
+    let p = parseCommission(raw);
+    if (p === null && (raw === undefined || raw === null || raw === "") && Array.isArray(body.marketingServices)) {
+        p = parseCommission(sumServicePercent(body.marketingServices));
+    }
+    body.marketingCommissionPercent = p;
+}
+
 /* ------------------------- validation ------------------------- */
 
-function validateListingPayload(body) {
+function validateListingPayload(body, { requireCommission = true } = {}) {
     const missing = [];
     if (!body.productName?.trim()) missing.push("Product name");
     if (!body.brandNotApplicable && !body.brandName?.trim()) missing.push("Brand");
@@ -345,12 +358,10 @@ function validateListingPayload(body) {
     if (typeof body.gstInclusive !== "boolean") missing.push("Whether price with GST");
     if (typeof body.freightIncluded !== "boolean") missing.push("Whether freight is included");
 
-    if (!Array.isArray(body.marketingServices)) {
-        // Only legacy listings edited without choosing services reach here (percent comes from the DB row).
-        const mcp = Number(body.marketingCommissionPercent);
-        if (!(mcp >= 0.25 && mcp <= 100)) missing.push("Marketing & Promotion plan");
+    const c = body.marketingCommissionPercent;
+    if (requireCommission ? !isValidCommission(c) : (c !== undefined && !isValidCommission(c))) {
+        missing.push("Commission % (between 0.25 and 99)");
     }
-
 
     if (body.sampleAvailable) {
         if (!(Number(body.sampleQuantity) > 0)) missing.push("Sample quantity");
@@ -415,9 +426,8 @@ function toListingRow(body, brand, sellerDispatch) {
         gst_inclusive_input: Boolean(body.gstInclusive),
         freight_included: Boolean(body.freightIncluded),
         validity_hours: resolveValidityHours(body.validityHours),
-        ...(Array.isArray(body.marketingServices)
-            ? resolveMarketingFields(body.marketingServices)
-            : { marketing_commission_percent: Number(body.marketingCommissionPercent) }), // legacy carry-over, services untouched
+        // Only written when a valid commission was sent (edits that don't touch it leave the stored value alone).
+        ...(isValidCommission(body.marketingCommissionPercent) ? resolveMarketingFields(body.marketingCommissionPercent) : {}),
 
 
         pack_size: packSize,
@@ -471,7 +481,8 @@ export async function createSubmission(req, res) {
     const sellerId = req.sellerId;
     const body = req.body || {};
 
-    delete body.marketingCommissionPercent; // creates must choose services; a client percent is never trusted
+    // delete body.marketingCommissionPercent; // creates must choose services; a client percent is never trusted
+    normalizeCommissionInput(body);
 
     const missing = validateListingPayload(body);
     if (missing.length) return res.status(400).json({ success: false, message: `Please provide: ${missing.join(", ")}.`, missing });
@@ -718,7 +729,8 @@ export async function createListingForExistingBrand(req, res) {
     const forceApprove = req.adminForceApprove === true;
     const sellerId = req.sellerId;
     const body = req.body || {};
-    delete body.marketingCommissionPercent; // creates must choose services; a client percent is never trusted
+    // delete body.marketingCommissionPercent; // creates must choose services; a client percent is never trusted
+    normalizeCommissionInput(body);
     const { genericProductBrandId } = body;
     console.log("sellerId", sellerId);
     console.log("body", body);
@@ -979,8 +991,8 @@ export async function updateSubmission(req, res) {
         gstInclusive: body.gstInclusive ?? existing.gst_inclusive_input,
         freightIncluded: body.freightIncluded ?? existing.freight_included,
         validityHours: body.validityHours ?? existing.validity_hours,
-        marketingServices: Array.isArray(body.marketingServices) ? body.marketingServices : null,
-        marketingCommissionPercent: existing.marketing_commission_percent, // never client-controlled
+        // undefined = the editor didn't touch it: stored percent stays as it is
+        marketingCommissionPercent: body.marketingCommissionPercent == null ? undefined : parseCommission(body.marketingCommissionPercent),
 
         sampleAvailable: body.sampleAvailable ?? existing.sample_available,
         sampleQuantity: body.sampleQuantity ?? existing.sample_quantity,
@@ -1005,7 +1017,7 @@ export async function updateSubmission(req, res) {
         qualityCertificates: body.qualityCertificates ?? existing.quality_certificates,
     };
 
-    const missing = validateListingPayload(merged);
+    const missing = validateListingPayload(merged, { requireCommission: false });
     if (missing.length) return res.status(400).json({ success: false, message: `Please provide: ${missing.join(", ")}.`, missing });
 
     const sellerDispatch = await getSellerDispatchInfo(sellerId);

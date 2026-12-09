@@ -2,6 +2,7 @@
 import jwt from "jsonwebtoken";
 import { supabase } from "../config/supabase.js";
 import { validateGSTIN, fetchGstinDetails } from "../services/gst.service.js";
+import { parseCommission, sumServicePercent } from "../../shared/marketingServices.js";
 import { resolveSellerByGstin, startPublishInBackground } from "../services/stagedListings.service.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -84,7 +85,11 @@ export async function stageListing(req, res) {
     if (!name) return res.status(400).json({ success: false, message: "Product name is required." });
     if (!payload.brandNotApplicable && !String(payload.brandName || "").trim()) return res.status(400).json({ success: false, message: "Brand is required." });
     if (!Array.isArray(payload.images) || !payload.images.length) return res.status(400).json({ success: false, message: "Add at least one photo." });
-    delete payload.rfqEnquiryId; delete payload.marketingCommissionPercent;
+    delete payload.rfqEnquiryId;
+    let pct = parseCommission(payload.marketingCommissionPercent);
+    if (pct === null && payload.marketingCommissionPercent == null && Array.isArray(payload.marketingServices)) pct = parseCommission(sumServicePercent(payload.marketingServices));
+    if (pct === null) return res.status(400).json({ success: false, message: "Commission must be between 0.25% and 99%." });
+    payload.marketingCommissionPercent = pct;
 
     try {
         const r = await resolveSellerByGstin(gstin);

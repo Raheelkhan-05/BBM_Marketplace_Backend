@@ -69,3 +69,40 @@ export function feeExample(orderValue, percent) {
     const gst = round2(fee * MARKETING_FEE_GST_PERCENT / 100);
     return { fee, gst, total: round2(fee + gst) };
 }
+
+/* ================= Single custom commission =================
+   Replaces picking individual services. Stored in marketing_commission_percent. */
+export const COMMISSION_MIN = 0.25;
+export const COMMISSION_MAX = 99;
+export const DEFAULT_COMMISSION_PERCENT = 0.25;
+export const COMMISSION_PLAN_KEY = "commission";
+export const COMMISSION_PLAN_LABEL = "Promotion & Visibility commission";
+export const COMMISSION_TIERS = [
+    { label: "Low", from: COMMISSION_MIN, range: "under 5%" },
+    { label: "Medium", from: 5, range: "5–14%" },
+    { label: "High", from: 15, range: "15–29%" },
+    { label: "Top", from: 30, range: "30%+" },
+];
+
+// number (2 decimals) when valid, otherwise null
+export function parseCommission(v) {
+    if (typeof v !== "number" && typeof v !== "string") return null;
+    if (typeof v === "string" && v.trim() === "") return null;
+    const n = typeof v === "number" ? v : Number(v.replace(/[%\s]/g, ""));
+    if (!Number.isFinite(n)) return null;
+    const r = round2(n);
+    return r >= COMMISSION_MIN && r <= COMMISSION_MAX ? r : null;
+}
+export const isValidCommission = (v) => parseCommission(v) !== null;
+
+export function clampCommission(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return DEFAULT_COMMISSION_PERCENT;
+    return round2(Math.min(COMMISSION_MAX, Math.max(COMMISSION_MIN, n)));
+}
+export function commissionTier(p) {            // 0..3
+    let t = 0;
+    COMMISSION_TIERS.forEach((x, i) => { if (Number(p) >= x.from) t = i; });
+    return t;
+}
+export const buildCommissionPlan = (p) => [{ key: COMMISSION_PLAN_KEY, label: COMMISSION_PLAN_LABEL, percent: p }];

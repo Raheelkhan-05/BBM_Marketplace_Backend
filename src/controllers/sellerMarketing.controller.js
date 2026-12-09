@@ -1,51 +1,38 @@
 import { supabase } from "../config/supabase.js";
 import { publishListingChange } from "../services/listingRealtime.service.js";
 import { resolveMarketingFields } from "../services/marketing.service.js";
-import { computeNextServices, isKnownServiceKey } from "../../shared/marketingServices.js";
+import { parseCommission, sumServicePercent } from "../../shared/marketingServices.js";
 
 const MAX_IDS = 200;
-const FIELDS = "id, marketing_services, marketing_commission_percent, marketing_legacy_percent";
+const FIELDS = "id, marketing_services, marketing_plan, marketing_commission_percent, marketing_legacy_percent";
 
-// PATCH /api/seller/catalog/marketing/bulk  { submissionIds, mode: set|add|remove, services }
+// PATCH /api/seller/catalog/marketing/bulk  { submissionIds, percent }
 export async function bulkUpdateMarketing(req, res) {
     const sellerId = req.sellerId;
-    const { submissionIds, mode = "set", services } = req.body || {};
+    const { submissionIds, percent, mode, services } = req.body || {};
 
     if (!Array.isArray(submissionIds) || !submissionIds.length) return res.status(400).json({ success: false, message: "Select at least one listing." });
-    if (!["set", "add", "remove"].includes(mode)) return res.status(400).json({ success: false, message: "Invalid mode." });
-    if (!Array.isArray(services) || services.some((k) => !isKnownServiceKey(k))) return res.status(400).json({ success: false, message: "Unknown marketing service." });
-    if (mode !== "set" && !services.length) return res.status(400).json({ success: false, message: "Choose at least one service." });
+
+    let pct = parseCommission(percent);
+    // an old cached client still sends { mode: "set", services }
+    if (pct === null && (percent === undefined || percent === null) && mode === "set" && Array.isArray(services)) {
+        pct = parseCommission(sumServicePercent(services));
+    }
+    if (pct === null) return res.status(400).json({ success: false, message: "Commission must be between 0.25% and 99%." });
 
     const ids = [...new Set(submissionIds.filter((x) => typeof x === "string"))];
     if (ids.length > MAX_IDS) return res.status(400).json({ success: false, message: `Update at most ${MAX_IDS} listings at a time.` });
 
-    const { data: rows, error } = await supabase
-        .from("seller_product_submissions").select("id, marketing_services")
-        .eq("seller_id", sellerId).in("id", ids);
+    const { data, error } = await supabase.from("seller_product_submissions")
+        .update(resolveMarketingFields(pct))
+        .eq("seller_id", sellerId).is("deleted_at", null).in("id", ids)
+        .select(FIELDS);
     if (error) return res.status(500).json({ success: false, message: error.message });
-    if (!rows?.length) return res.status(404).json({ success: false, message: "Listings not found." });
+    if (!data?.length) return res.status(404).json({ success: false, message: "Listings not found." });
 
-    // One UPDATE per distinct resulting plan (usually 1-2), not one per listing.
-    const groups = new Map();
-    for (const r of rows) {
-        const next = computeNextServices(r.marketing_services, mode, services);
-        const k = next.join(",");
-        if (!groups.has(k)) groups.set(k, { next, ids: [] });
-        groups.get(k).ids.push(r.id);
-    }
-
-    const results = await Promise.all([...groups.values()].map(async (g) => {
-        const { data, error: e } = await supabase.from("seller_product_submissions")
-            .update(resolveMarketingFields(g.next))
-            .eq("seller_id", sellerId).in("id", g.ids).select(FIELDS);
-        return { data: data || [], error: e };
-    }));
-
-    const items = results.flatMap((r) => r.data);
-    items.forEach((it) => void publishListingChange(it.id));
-
-    if (results.some((r) => r.error)) {
-        return res.status(500).json({ success: false, items, message: "Some listings couldn't be updated. Please retry." });
-    }
-    res.json({ success: true, items, skipped: ids.length - rows.length, message: `Updated ${items.length} listing${items.length === 1 ? "" : "s"}.` });
+    data.forEach((it) => void publishListingChange(it.id));
+    res.json({
+        success: true, items: data, skipped: ids.length - data.length,
+        message: `Updated ${data.length} listing${data.length === 1 ? "" : "s"}.`,
+    });
 }
