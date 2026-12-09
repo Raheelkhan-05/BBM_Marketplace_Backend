@@ -142,6 +142,7 @@ const dtoOf = (row, extra) => ({
     reminderAt: row.reminder_at || null,
     kind: row.sales_kind || "enquiry",
     hasProduct: !!row.product_name,
+    lastMessageAt: row.last_message_at || row.last_activity_at || row.created_at,
     // eff_city is only selected by the list query; other reads fall back to the city typed on the enquiry.
     city: row.eff_city ?? row.customer_city ?? null,
 });
@@ -586,7 +587,7 @@ export async function listThreads(req, res) {
 
                 query = (status === "reminder"
                     ? query.order("reminder_at", { ascending: true })
-                    : query.order("last_activity_at", { ascending: false }))
+                    : query.order("last_message_at", { ascending: false, nullsFirst: false }))
                     .order("id", { ascending: true })
                     .range(offset, offset + limit - 1);
 
@@ -648,6 +649,7 @@ export async function listThreads(req, res) {
             items: body.items.map((it) => ({ ...it, ...(unread.get(it.id) || { unread: 0, mentions: 0 }) })),
         };
         if (body.counts) out.counts = { ...body.counts, unread: unread.size };
+        out.unreadMessages = [...unread.values()].reduce((a, v) => a + (v.unread || 0), 0);
 
         res.json(out);
     } catch (e) {

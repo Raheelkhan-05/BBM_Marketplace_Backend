@@ -23,7 +23,20 @@ const db = supabaseAdmin || supabase;
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
 
 const HEAT_KEYS = ["hot", "warm", "cold", "dead"];
-const ENQUIRY_STATUSES = ["open", "won", "lost", "reminder", "cold"];
+const ENQUIRY_STATUSES = ["open", "won", "lost", "reminder", "cold", "unread"];
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+const UNREAD_IDS_MAX = 500;
+
+// The calling admin's own unread numbers (only threads they are a participant of).
+async function unreadOf(actorId) {
+    const out = new Map();
+    const { data, error } = await db.rpc("sales_chat_unread", { p_user: actorId });
+    if (error) { console.error("[sales monitor lists] unread lookup failed:", error.message); return out; }
+    for (const r of data || []) {
+        if ((r.n_unread || 0) > 0) out.set(r.n_enquiry_id, { unread: r.n_unread || 0, mentions: r.n_mentions || 0 });
+    }
+    return out;
+}
 const MAX_LIMIT = 100;
 const ACTIVITY_PAGE_SIZE = 1000;
 
@@ -195,7 +208,8 @@ function applyEnquiryCommon(query, { companyId, actorId, search, dates, activity
     return applyMonitorConditions(query, conditions);
 }
 
-function applyEnquiryStatus(query, status) {
+function applyEnquiryStatus(query, status, unreadIds = []) {
+    if (status === "unread") return query.in("id", unreadIds.length ? unreadIds : [NIL_UUID]);
     if (status === "open") return query.neq("status", "closed");
     if (status === "won") return query.eq("status", "closed").eq("sales_outcome", "won");
     if (status === "lost") return query.eq("status", "closed").eq("sales_outcome", "lost");
@@ -277,6 +291,8 @@ export async function listMonitorEnquiries(req, res) {
         const search = safeSearch(req.query.q);
         const status = ENQUIRY_STATUSES.includes(req.query.status) ? req.query.status : "";
         const heat = [...HEAT_KEYS, "none"].includes(req.query.heat) ? req.query.heat : "";
+        const unread = await unreadOf(scope.actorId);
+        const unreadIds = [...unread.keys()].slice(0, UNREAD_IDS_MAX).sort();
 
         const activityIds = dates.start || dates.endExclusive
             ? await getActivityRecordIds("sales_thread_entries", "enquiry_id", dates, {
@@ -290,8 +306,8 @@ export async function listMonitorEnquiries(req, res) {
 
         let listQuery = db.from("rfq_enquiries").select("*", { count: "exact" });
         listQuery = applyEnquiryCommon(listQuery, filters);
-        listQuery = applyHeat(applyEnquiryStatus(listQuery, status), heat)
-            .order("last_activity_at", { ascending: false })
+        listQuery = applyHeat(applyEnquiryStatus(listQuery, status, unreadIds), heat)
+            .order("last_message_at", { ascending: false, nullsFirst: false })
             .order("id", { ascending: true })
             .range(offset, offset + limit - 1);
 
@@ -301,19 +317,19 @@ export async function listMonitorEnquiries(req, res) {
             let q = db.from("rfq_enquiries").select("id", { count: "exact", head: true });
             q = applyEnquiryCommon(q, filters);
             q = applyHeat(q, heat);
-            return applyEnquiryStatus(q, nextStatus);
+            return applyEnquiryStatus(q, nextStatus, unreadIds);
         };
 
         // Heat chip counts: same company / person / search / date / status filters, but not the heat filter itself.
         const heatCountQuery = (h) => {
             let q = db.from("rfq_enquiries").select("id", { count: "exact", head: true });
             q = applyEnquiryCommon(q, filters);
-            q = applyEnquiryStatus(q, status);
+            q = applyEnquiryStatus(q, status, unreadIds);
             return applyHeat(q, h);
         };
 
         const [
-            list, all, open, reminder, cold, won, lost,
+            list, all, open, reminder, cold, won, lost, unreadCount,
             hHot, hWarm, hCold, hDead, hNone,
         ] = await Promise.all([
             listQuery,
@@ -323,6 +339,7 @@ export async function listMonitorEnquiries(req, res) {
             countOrThrow(countsQuery("cold")),
             countOrThrow(countsQuery("won")),
             countOrThrow(countsQuery("lost")),
+            countOrThrow(countsQuery("unread")),
             countOrThrow(heatCountQuery("hot")),
             countOrThrow(heatCountQuery("warm")),
             countOrThrow(heatCountQuery("cold")),
@@ -394,6 +411,9 @@ export async function listMonitorEnquiries(req, res) {
                     pickName(names.get(lastId), r.last_updated_by_actor_name, latest?.author_name),
                 ),
                 lastActivityAt: r.last_activity_at || r.created_at,
+                lastMessageAt: r.last_message_at || r.last_activity_at || r.created_at,
+                unread: unread.get(r.id)?.unread || 0,
+                mentions: unread.get(r.id)?.mentions || 0,
                 createdAt: r.created_at,
                 createdById: createdId,
                 createdByName: pickName(names.get(createdId), r.created_by_actor_name),
@@ -407,7 +427,8 @@ export async function listMonitorEnquiries(req, res) {
             items,
             total: list.count ?? items.length,
             hasMore: offset + items.length < (list.count ?? 0),
-            counts: { all, open, reminder, cold, won, lost },
+            counts: { all, open, reminder, cold, won, lost, unread: unreadCount },
+            unreadMessages: [...unread.values()].reduce((a, v) => a + v.unread, 0),
             heatCounts: { hot: hHot, warm: hWarm, cold: hCold, dead: hDead, none: hNone },
         });
     } catch (e) {
