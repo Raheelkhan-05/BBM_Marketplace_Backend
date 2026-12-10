@@ -21,6 +21,10 @@
 // resolveBrandItemId() turns either into the UUID before any RPC runs, so a
 // slug can never reach a uuid column (that was the 500 "invalid input syntax
 // for type uuid"). Unknown slug -> 404 instead of 500.
+//
+// CHANGED (brand logo freshness): getBrandsPage no longer lets browsers / CDNs reuse a
+// response without asking first (it used to allow 30-60 s), so an updated brand logo shows
+// up on the next load. Responses still carry an ETag, so an unchanged list is a cheap 304.
 
 import { supabaseAdmin } from "../config/supabase.js";
 import { sanitizeStoreTheme } from "../utils/storeTheme.js";
@@ -474,6 +478,10 @@ export async function getSellersPage(req, res) {
 // GET /api/catalog/brands?q=&limit=&offset=&categoryId=
 // Per-viewer: guests see public-only counts, logged-in buyers see counts for
 // exactly the listings they can see (same rules as the Home feed).
+//
+// Caching: "no-cache" = the browser / CDN may keep a copy but must ask the server before reusing it.
+// Express adds an ETag to res.json(), so an unchanged list answers with a tiny 304. This is what makes an
+// updated brand logo appear on the next load instead of up to a minute later.
 export async function getBrandsPage(req, res) {
     const q = String(req.query.q || "").trim().slice(0, 100);
     const limit = Math.min(Math.max(parseIntSafe(req.query.limit, 24), 1), 60);
@@ -498,7 +506,7 @@ export async function getBrandsPage(req, res) {
         console.error("[catalog] getBrandsPage failed:", error.message);
         return res.status(500).json({ success: false, message: "Couldn't load brands." });
     }
-    res.set("Cache-Control", buyerId ? "private, max-age=30" : "public, max-age=60");
+    res.set("Cache-Control", buyerId ? "private, no-cache" : "public, no-cache");
     res.set("Vary", "Authorization");
     return res.json({ success: true, ...data });
 }
