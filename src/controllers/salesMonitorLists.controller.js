@@ -14,6 +14,7 @@ import { supabase, supabaseAdmin } from "../config/supabase.js";
 import { getTeamContext } from "../services/team.service.js";
 import { isUuid } from "../services/rfqValidation.js";
 import { STATUSES as ORDER_STATUSES } from "../services/orderBook.service.js";
+import { parseListIds, tagDefsFor } from "../services/salesLists.service.js";
 
 // Data client. Access is already restricted to company admins and every query is scoped to the company,
 // so the service client is used to make sure RLS never hides teammates' records from the admin.
@@ -225,6 +226,10 @@ function applyHeat(query, heat) {
     return query;
 }
 
+// Filter by the chosen lists (any of them). Needs the embedded relation in the select string.
+const withLists = (cols, ids) => (ids.length ? `${cols}, sales_list_items!inner(list_id)` : cols);
+const applyLists = (q, ids) => (ids.length ? q.in("sales_list_items.list_id", ids) : q);
+
 // -----------------------------------------------------------------------------
 // PROFILE NAMES
 // -----------------------------------------------------------------------------
@@ -291,6 +296,7 @@ export async function listMonitorEnquiries(req, res) {
         const search = safeSearch(req.query.q);
         const status = ENQUIRY_STATUSES.includes(req.query.status) ? req.query.status : "";
         const heat = [...HEAT_KEYS, "none"].includes(req.query.heat) ? req.query.heat : "";
+        const listIds = parseListIds(req.query.lists);
         const unread = await unreadOf(scope.actorId);
         const unreadIds = [...unread.keys()].slice(0, UNREAD_IDS_MAX).sort();
 
@@ -304,8 +310,8 @@ export async function listMonitorEnquiries(req, res) {
 
         const filters = { companyId: scope.companyId, actorId: actorFilter, search, dates, activityIds };
 
-        let listQuery = db.from("rfq_enquiries").select("*", { count: "exact" });
-        listQuery = applyEnquiryCommon(listQuery, filters);
+        let listQuery = db.from("rfq_enquiries").select(withLists("*", listIds), { count: "exact" });
+        listQuery = applyLists(applyEnquiryCommon(listQuery, filters), listIds);
         listQuery = applyHeat(applyEnquiryStatus(listQuery, status, unreadIds), heat)
             .order("last_message_at", { ascending: false, nullsFirst: false })
             .order("id", { ascending: true })
@@ -314,16 +320,15 @@ export async function listMonitorEnquiries(req, res) {
         // Status tab counts: same filters as the list (including heat), except the selected status.
         // Including heat keeps the tab numbers consistent with the rows the person actually sees.
         const countsQuery = (nextStatus = "") => {
-            let q = db.from("rfq_enquiries").select("id", { count: "exact", head: true });
-            q = applyEnquiryCommon(q, filters);
+            let q = db.from("rfq_enquiries").select(withLists("id", listIds), { count: "exact", head: true });
+            q = applyLists(applyEnquiryCommon(q, filters), listIds);
             q = applyHeat(q, heat);
             return applyEnquiryStatus(q, nextStatus, unreadIds);
         };
 
-        // Heat chip counts: same company / person / search / date / status filters, but not the heat filter itself.
         const heatCountQuery = (h) => {
-            let q = db.from("rfq_enquiries").select("id", { count: "exact", head: true });
-            q = applyEnquiryCommon(q, filters);
+            let q = db.from("rfq_enquiries").select(withLists("id", listIds), { count: "exact", head: true });
+            q = applyLists(applyEnquiryCommon(q, filters), listIds);
             q = applyEnquiryStatus(q, status, unreadIds);
             return applyHeat(q, h);
         };
@@ -384,6 +389,7 @@ export async function listMonitorEnquiries(req, res) {
             actorIds.push(r.created_by_actor_id, r.last_updated_by_actor_id || latest?.author_id);
         }
         const names = await profileNames(actorIds);
+        const tagDefs = await tagDefsFor(ids);
 
         const items = rows.map((r) => {
             const latest = latestByEnquiry.get(r.id);
@@ -404,6 +410,7 @@ export async function listMonitorEnquiries(req, res) {
                 status: r.status === "closed" ? "closed" : "open",
                 outcome: r.sales_outcome || null,
                 heat: r.sales_heat || null,
+                lists: tagDefs.get(r.id) || [],
                 reminderAt: r.reminder_at || null,
                 quotesCount: quoteCounts.get(r.id) || 0,
                 lastPreview: fixPreview(

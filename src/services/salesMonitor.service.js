@@ -59,6 +59,8 @@ function ping(companyId, teamId) {
     pings.set(companyId, state);
 }
 
+export const pingMonitor = (companyId, teamId) => ping(companyId, teamId);
+
 /* ---------------------------------- logging ---------------------------------- */
 export async function logSalesActivity({
     companyId, teamId = null, actorId, actorName = null, module, kind, entityType = null, entityId = null,

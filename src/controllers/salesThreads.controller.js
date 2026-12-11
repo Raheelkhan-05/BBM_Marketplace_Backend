@@ -34,6 +34,7 @@ import { saveContactsForCustomer } from "../services/sellerCustomerContact.servi
 import { parseContact, parseContactList } from "../services/customerContacts.service.js";
 import { cleanMentions, afterMessage } from "../services/salesChat.service.js";
 import { cleanCity, cityKey } from "../services/cityName.js";
+import { parseListIds, tagIdsFor } from "../services/salesLists.service.js";
 
 import { syncThreadViews } from "../services/salesThreadSync.service.js";
 
@@ -529,6 +530,7 @@ export async function listThreads(req, res) {
         const heat = [...HEATS, "none"].includes(req.query.heat) ? req.query.heat : "";
         const heatStatus = ["open", "won", "lost", "reminder", "cold"].includes(status) ? status : "";
         const cityF = parseCityFilter(req.query.cities);
+        const listIds = parseListIds(req.query.lists);
 
         const { unread, shared } = await liveState(actorId, ownerId);
         const unreadIds = status === "unread" ? [...unread.keys()].slice(0, UNREAD_IDS_MAX).sort() : [];
@@ -536,7 +538,7 @@ export async function listThreads(req, res) {
         const ver = await getVer(`sa:${actorId}`);
 
         const body = await cached(
-            `stl:${actorId}:${ver}:${hashKey([q, status, heat, limit, offset, unreadIds.join(","), shared.join(","), cityF.keys.join("|"), cityF.none])}`,
+            `stl:${actorId}:${ver}:${hashKey([q, status, heat, limit, offset, unreadIds.join(","), shared.join(","), cityF.keys.join("|"), cityF.none, listIds.join(",")])}`,
             45,
             async () => {
                 // my own threads + the ones I was added to
@@ -550,7 +552,12 @@ export async function listThreads(req, res) {
                 const count = () => scoped(supabase.from("rfq_enquiries").select("id", { count: "exact", head: true }));
 
                 // eff_city is a SQL computed column (GST city > customer's manual city > city typed on the enquiry)
-                let query = scoped(supabase.from("rfq_enquiries").select("*, eff_city", { count: "exact" }));
+                let query = scoped(supabase.from("rfq_enquiries").select(
+                    listIds.length ? "*, eff_city, sales_list_items!inner(list_id)" : "*, eff_city", { count: "exact" }));
+                // list filter: any of the chosen lists, and only MY tags (a teammate's private lists never leak)
+                if (listIds.length) {
+                    query = query.in("sales_list_items.list_id", listIds).eq("sales_list_items.owner_id", actorId);
+                }
 
                 if (status === "open") query = query.neq("status", "closed");
                 else if (status === "won") query = query.eq("status", "closed").eq("sales_outcome", "won");
@@ -644,9 +651,16 @@ export async function listThreads(req, res) {
             },
         );
 
+        // tags are live per person (like unread), so they are never served stale from the cache
+        // const tagMap = await tagIdsFor(actorId, body.items.map((it) => it.id));
+        const tagMap = await tagIdsFor(body.items.map((it) => it.id));
         const out = {
             ...body,
-            items: body.items.map((it) => ({ ...it, ...(unread.get(it.id) || { unread: 0, mentions: 0 }) })),
+            items: body.items.map((it) => ({
+                ...it,
+                listIds: tagMap.get(it.id) || [],
+                ...(unread.get(it.id) || { unread: 0, mentions: 0 }),
+            })),
         };
         if (body.counts) out.counts = { ...body.counts, unread: unread.size };
         out.unreadMessages = [...unread.values()].reduce((a, v) => a + (v.unread || 0), 0);

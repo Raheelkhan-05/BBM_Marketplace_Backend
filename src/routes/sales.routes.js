@@ -11,6 +11,7 @@ import {
 import { listSalesEnquiries, createSalesEnquiry, updateSalesEnquiry, closeSalesEnquiry } from "../controllers/salesEnquiries.controller.js";
 import { gstAddress } from "../controllers/orderBook.controller.js";
 import salesThreadRoutes from "./salesThreads.routes.js";
+import salesListRoutes from "./salesLists.routes.js";
 import orderBookSalesRoutes from "./orderBookSales.routes.js";
 
 const router = Router();
@@ -38,5 +39,6 @@ router.patch("/enquiries/:id", authWriteLimiter, updateSalesEnquiry);
 router.post("/enquiries/:id/close", authWriteLimiter, closeSalesEnquiry);
 
 router.use("/threads", salesThreadRoutes);
+router.use("/lists", salesListRoutes);     // private lists + groups for the salesperson's own enquiries
 router.use("/order-book", orderBookSalesRoutes);
 export default router;
