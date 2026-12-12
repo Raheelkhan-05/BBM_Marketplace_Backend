@@ -24,22 +24,15 @@ async function restrictedRole(actorId) {
   return ctx.isMember && ["salesperson", "custom"].includes(ctx.role) ? ctx.role : null;
 }
 
+// These routes act as the logged-in person, never as the company owner.
+const OWN_IDENTITY = [/^\/api\/tasks(\/|$)/];
+
 // true = act as the logged-in person, never as the company owner
 async function usesOwnIdentity(req, actorId) {
   const p = pathOf(req);
   if (/^\/api\/tasks(\/|$)/.test(p)) return true;
   const limited = await restrictedRole(actorId);
   return limited === "custom" || (limited === "salesperson" && /^\/api\/notifications(\/|$)/.test(p));
-}
-
-// These routes act as the logged-in person, never as the company owner.
-const OWN_IDENTITY = [/^\/api\/tasks(\/|$)/];
-
-async function usesOwnIdentity(req, actorId) {
-  const p = pathOf(req);
-  if (OWN_IDENTITY.some((re) => re.test(p))) return true;
-  // A salesperson must only ever see their own notifications.
-  return /^\/api\/notifications(\/|$)/.test(p) && (await isSalesperson(actorId));
 }
 
 export function verifyAuthToken(token) {
