@@ -110,7 +110,7 @@ export async function createInvite(req, res) {
         const parsed = normalizeContact(req.body?.value ?? req.body?.identifier);
         const role = req.body?.role === undefined ? "member" : req.body.role;
         if (!["member", "salesperson", "custom"].includes(role)) return res.status(400).json({ success: false, message: "Invalid role." });
-        const roleName = role === "custom" ? cleanRoleName(req.body?.roleName) : null;
+        let roleName = role === "custom" ? cleanRoleName(req.body?.roleName) : null;
         if (role === "custom" && !roleName) return res.status(400).json({ success: false, message: "Enter a role name of 2-30 characters that isn't a reserved word like Admin or Member." });
 
         if (!parsed) return res.status(400).json({ success: false, message: "Enter a valid 10-digit mobile number or email address." });
@@ -282,7 +282,7 @@ export async function setMemberRole(req, res) {
         }
         const role = req.body?.role;
         if (!["admin", "member", "salesperson", "custom"].includes(role)) return res.status(400).json({ success: false, message: "Invalid role." });
-        const roleName = role === "custom" ? cleanRoleName(req.body?.roleName) : null;
+        let roleName = role === "custom" ? cleanRoleName(req.body?.roleName) : null;
         if (role === "custom" && !roleName) return res.status(400).json({ success: false, message: "Enter a valid role name that isn't a reserved word." });
         const targetId = req.params.userId;
         if (!ctx.teamId) return res.status(404).json({ success: false, message: "Member not found." });
