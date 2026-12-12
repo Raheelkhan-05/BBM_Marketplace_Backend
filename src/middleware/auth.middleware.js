@@ -5,7 +5,10 @@ import { getTeamContext } from "../services/team.service.js";
 
 const AUTH_JWT_SECRET = process.env.AUTH_JWT_SECRET;
 
-const SALES_ALLOWED = [/^\/api\/auth\/me$/, /^\/api\/sales(\/|$)/, /^\/api\/sales-chat(\/|$)/, /^\/api\/geo(\/|$)/];
+const SALES_ALLOWED = [
+  /^\/api\/auth\/me$/, /^\/api\/sales(\/|$)/, /^\/api\/sales-chat(\/|$)/, /^\/api\/geo(\/|$)/,
+  /^\/api\/tasks(\/|$)/, /^\/api\/notifications(\/|$)/,
+];
 const SALES_READONLY = [/^\/api\/team$/];
 
 const pathOf = (req) => String(req.originalUrl || req.url || "").split("?")[0].replace(/\/+$/, "");
@@ -18,6 +21,16 @@ const salesAllowed = (req) => {
 async function isSalesperson(actorId) {
   const ctx = await getTeamContext(actorId);
   return ctx.isMember && ctx.role === "salesperson";
+}
+
+// These routes act as the logged-in person, never as the company owner.
+const OWN_IDENTITY = [/^\/api\/tasks(\/|$)/];
+
+async function usesOwnIdentity(req, actorId) {
+  const p = pathOf(req);
+  if (OWN_IDENTITY.some((re) => re.test(p))) return true;
+  // A salesperson must only ever see their own notifications.
+  return /^\/api\/notifications(\/|$)/.test(p) && (await isSalesperson(actorId));
 }
 
 export function verifyAuthToken(token) {
@@ -49,7 +62,7 @@ export async function requireAuth(req, res, next) {
   try {
     const [{ data: profile, error: profileErr }] = await Promise.all([
       supabaseAdmin.from("profiles").select("id").eq("id", actorId).is("deleted_at", null).maybeSingle(),
-      applyTeamContext(req, res),
+      usesOwnIdentity(req, actorId).then((own) => (own ? null : applyTeamContext(req, res))),
     ]);
     // A failed query is NOT "this session is invalid". Answering 401 here made a brief DB/network
     // blip log people out. Only a clean "no such profile" is a 401.

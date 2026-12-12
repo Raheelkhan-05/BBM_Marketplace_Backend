@@ -55,6 +55,7 @@ import impersonationRoutes from "./routes/impersonation.routes.js";
 import adminImpersonationRoutes from "./routes/adminImpersonation.routes.js";
 import orderTransportRoutes from "./routes/orderTransport.routes.js";
 import adsRoutes from "./routes/ads.routes.js";
+import tasksRoutes from "./routes/tasks.routes.js";
 
 
 export function createApp() {
@@ -132,6 +133,7 @@ export function createApp() {
 
   app.use("/api/auth", authRoutes);
   app.use("/api/impersonation", impersonationRoutes);
+  app.use("/api/tasks", tasksRoutes);
   app.use("/api/seo", seoRoutes);
   app.use("/api/sales", salesRoutes);
   app.use("/api/seller/gst-access", gstAccessRoutes);
