@@ -20,6 +20,15 @@ export function cleanRoleName(raw) {
     return RESERVED.has(key) || RESERVED.has(key.replace(/s$/, "")) ? null : name;
 }
 
+// Saves the role for this team and returns its saved spelling.
+export async function rememberRole(teamId, name) {
+    const { error } = await supabaseAdmin.from("team_roles").insert({ team_id: teamId, name });
+    if (!error) return name;
+    if (error.code !== "23505") { console.error("[team] role not saved:", error.message); return name; }
+    const { data } = await supabaseAdmin.from("team_roles").select("name").eq("team_id", teamId).ilike("name", name).maybeSingle();
+    return data?.name || name;
+}
+
 // Who belongs to a company (owner + members), with names. Used for audit logs.
 export async function describeCompany(companyId) {
     const { data: team } = await supabaseAdmin.from("teams").select("id").eq("owner_id", companyId).maybeSingle();

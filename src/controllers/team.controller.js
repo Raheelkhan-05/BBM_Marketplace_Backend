@@ -7,7 +7,7 @@ import {
     TEAM_MAX_MEMBERS, INVITE_TTL_HOURS,
     normalizeContact, maskContact, getTeamContext, invalidateTeamContext, ensureTeam,
     isCompanyOnboarded, companyNameOf, contactConflict, newInviteToken, hashToken, enrichStoredRows,
-    inviteExpiry, inviteLink, deliverInvite, logActivity, releaseStubContact, cleanRoleName,
+    inviteExpiry, inviteLink, deliverInvite, logActivity, releaseStubContact, cleanRoleName, rememberRole,
 } from "../services/team.service.js";
 import { getIO } from "../socket/io.js";
 
@@ -86,13 +86,19 @@ export async function getTeam(req, res) {
             invites = (data || []).map(shapeInvite);
         }
 
+        let customRoles = [];
+        if (isAdmin && ctx.teamId) {
+            const { data } = await supabaseAdmin.from("team_roles").select("name").eq("team_id", ctx.teamId).order("name");
+            customRoles = (data || []).map((r) => r.name);
+        }
+
         res.json({
             success: true, teamId: ctx.teamId, companyName,
             myRole: isAdmin ? "admin" : "member",
             canInvite: isAdmin && onboarded, companyOnboarded: onboarded, sellerEnabled,
             canManageRoles: isOwner,
             limits: { maxMembers: TEAM_MAX_MEMBERS, inviteHours: INVITE_TTL_HOURS },
-            members, invites,
+            members, invites, customRoles,
         });
     } catch (e) { serverError(res, e, "getTeam"); }
 }
@@ -137,6 +143,7 @@ export async function createInvite(req, res) {
             .eq("team_id", teamId).eq("channel", parsed.channel).eq("value", parsed.value)
             .eq("status", "pending").lt("expires_at", new Date().toISOString());
 
+        if (roleName) roleName = await rememberRole(teamId, roleName);
         const token = newInviteToken();
         const { data: invite, error } = await supabaseAdmin.from("team_invites").insert({
             team_id: teamId, channel: parsed.channel, value: parsed.value, role: role, role_name: roleName,
@@ -284,6 +291,7 @@ export async function setMemberRole(req, res) {
         const { data: row } = await supabaseAdmin.from("team_members").select("id, role, role_name")
             .eq("team_id", ctx.teamId).eq("user_id", targetId).maybeSingle();
         if (!row) return res.status(404).json({ success: false, message: "Member not found." });
+        if (roleName) roleName = await rememberRole(ctx.teamId, roleName);
         if (row.role === role && (row.role_name || null) === roleName) return res.json({ success: true, role });
 
         const { error } = await supabaseAdmin.from("team_members").update({ role, role_name: roleName }).eq("id", row.id);
