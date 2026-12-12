@@ -18,6 +18,7 @@ router.patch("/statuses/:id", authWriteLimiter, C.statuses.patch);
 router.delete("/statuses/:id", authWriteLimiter, C.statuses.remove);
 
 router.get("/", C.listTasks);
+router.post("/attachments/sign", authWriteLimiter, C.signDraftAttachment);
 router.post("/", authWriteLimiter, C.createTask);
 
 router.get("/:id", C.getTask);

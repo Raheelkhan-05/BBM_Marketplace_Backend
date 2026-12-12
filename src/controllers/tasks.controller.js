@@ -31,6 +31,8 @@ export async function taskContext(req, res, next) {
         next();
     } catch (e) { console.error("[tasks] context failed:", e?.message || e); fail(res, 500, "Couldn't load your workspace."); }
 }
+
+const draftPrefix = (c) => `tasks/drafts/${c.companyId}/${c.actorId}/`;
 const actorOf = (c) => ({ id: c.actorId, name: c.name });
 const person = (c, id) => c.people.find((p) => p.userId === String(id));
 
@@ -229,10 +231,13 @@ export async function createTask(req, res) {
         const collabs = [...new Set((Array.isArray(b.collaborators) ? b.collaborators : []).map(String))]
             .map((id) => person(c, id)).filter((p) => p && p.userId !== c.actorId && p.userId !== assignee.userId).slice(0, 20);
 
+        const attachments = cleanAttachments(b.attachments, null, (p) => p.startsWith(draftPrefix(c)));
+        if (!attachments) return fail(res, 400, "Attachments are invalid.");
+
         const now = new Date().toISOString();
         const self = assignee.userId === c.actorId;
         const { data: task, error } = await db.from("tasks").insert({
-            company_id: c.companyId, title, description, type_id: type?.id || null, priority, frequency,
+            company_id: c.companyId, title, description, attachments, type_id: type?.id || null, priority, frequency,
             start_date: start, due_date: due, next_review_at: one ? null : addInterval(start, frequency),
             state: "open", created_by: c.actorId, created_by_name: c.name,
             assigned_to: assignee.userId, assigned_to_name: assignee.name, assignee_accepted_at: self ? now : null,
@@ -291,11 +296,13 @@ export async function getTask(req, res) {
         if (error) throw error;
         const hasOlder = (data || []).length > limit;
         const page = (data || []).slice(0, limit).reverse();
+        const [desc] = await T.hydrateEntries([{ attachments: task.attachments }]); // adds signed links
 
         res.json({
             success: true, task: T.taskDto(task), me: c.actorId,
             participants: parts.map((p) => T.participantDto(p, task)).sort((a, b) => (a.isOwner ? -1 : b.isOwner ? 1 : a.isAssignee ? -1 : b.isAssignee ? 1 : 0)),
             perms: T.permsOf(task, mine, c), entries: await T.hydrateEntries(page), hasOlder,
+            attachments: desc.attachments,
         });
     } catch (e) { oops(res, e); }
 }
@@ -313,56 +320,109 @@ export async function patchTask(req, res) {
         if (!T.permsOf(task, mine, c).canManage) return fail(res, 403, "Only the task owner or an admin can change this.");
 
         const patch = {}, lines = [];
+        const log = (what) => lines.push(`${c.name} ${what}`);
+        const today = todayIST();
+        const word = (f) => f.replace("one_time", "one time").replace("half_yearly", "half-yearly");
+
         if ("title" in b) {
             const t = str(b.title, 120);
             if (t.length < 2) return fail(res, 400, "Give the task a title (at least 2 characters).");
-            if (t !== task.title) { patch.title = t; lines.push(`${c.name} renamed the task to “${t}”`); }
+            if (t !== task.title) { patch.title = t; log(`renamed the task from “${task.title}” to “${t}”`); }
         }
         if ("description" in b) {
             const d = text(b.description, 4000);
-            if (d !== task.description) { patch.description = d; lines.push(`${c.name} updated the description`); }
+            if (d !== task.description) {
+                patch.description = d;
+                const before = str(task.description, 200);
+                log(before ? `updated the description. Before: “${before}${task.description.length > 200 ? "…" : ""}”` : "added a description");
+            }
+        }
+        if ("attachments" in b) {
+            const old = task.attachments || [];
+            const next = cleanAttachments(b.attachments, null, (p) => p.startsWith(draftPrefix(c)) || old.some((a) => a.path === p));
+            if (!next) return fail(res, 400, "Attachments are invalid.");
+            const added = next.filter((a) => !old.some((o) => o.path === a.path));
+            const removed = old.filter((o) => !next.some((a) => a.path === o.path));
+            if (added.length || removed.length) patch.attachments = next;
+            if (added.length) log(`added ${added.map((a) => a.name).join(", ")}`);
+            if (removed.length) log(`removed ${removed.map((a) => a.name).join(", ")}`);
         }
         if ("priority" in b) {
             if (!T.PRIORITIES.includes(b.priority)) return fail(res, 400, "Invalid priority.");
-            if (b.priority !== task.priority) { patch.priority = b.priority; lines.push(`${c.name} changed the priority from ${task.priority} to ${b.priority}`); }
+            if (b.priority !== task.priority) { patch.priority = b.priority; log(`changed the priority from ${task.priority} to ${b.priority}`); }
         }
-        for (const [key, table, col, word] of [["typeId", "task_types", "type_id", "type"], ["statusId", "task_statuses", "status_id", "status"]]) {
+        for (const [key, table, col, label] of [["typeId", "task_types", "type_id", "type"], ["statusId", "task_statuses", "status_id", "status"]]) {
             if (!(key in b)) continue;
-            const row = await ownedCatalogRow(table, b.statusId === undefined && key === "statusId" ? null : b[key] || null, c.companyId);
-            if (row === false) return fail(res, 400, `The selected ${word} isn't valid.`);
-            if ((row?.id || null) !== (task[col] || null)) {
-                patch[col] = row?.id || null;
-                lines.push(row ? `${c.name} set the ${word} to “${row.name}”` : `${c.name} cleared the ${word}`);
+            const row = await ownedCatalogRow(table, b[key] || null, c.companyId);
+            if (row === false) return fail(res, 400, `The selected ${label} isn't valid.`);
+            if ((row?.id || null) === (task[col] || null)) continue;
+            const old = await ownedCatalogRow(table, task[col], c.companyId);
+            patch[col] = row?.id || null;
+            log(`changed the ${label} from ${old ? `“${old.name}”` : "none"} to ${row ? `“${row.name}”` : "none"}`);
+        }
+
+        // schedule
+        const freq = "frequency" in b ? b.frequency : task.frequency;
+        if (!T.FREQ_KEYS.includes(freq)) return fail(res, 400, "Invalid frequency.");
+        const start = "startDate" in b ? b.startDate : task.start_date;
+        if (start !== task.start_date) {
+            if (!isDate(start) || start < today) return fail(res, 400, "The new start date can't be in the past.");
+            patch.start_date = start;
+            log(`changed the start date from ${fmtDay(task.start_date)} to ${fmtDay(start)}`);
+        }
+        if (freq !== task.frequency) { patch.frequency = freq; log(`changed the frequency from ${word(task.frequency)} to ${word(freq)}`); }
+
+        if (freq === "one_time") {
+            const due = "dueDate" in b ? b.dueDate : task.due_date;
+            if (!isDate(due)) return fail(res, 400, "Choose the due date.");
+            if (due < start) return fail(res, 400, "The due date can't be before the start date.");
+            if (due !== task.due_date) {
+                patch.due_date = due;
+                log(task.due_date ? `changed the due date from ${fmtDay(task.due_date)} to ${fmtDay(due)}` : `set the due date to ${fmtDay(due)}`);
             }
+            if (task.next_review_at) patch.next_review_at = null;
+        } else {
+            if (task.due_date) { patch.due_date = null; log("removed the due date"); }
+            let review = "nextReviewAt" in b ? b.nextReviewAt : task.next_review_at;
+            if ("nextReviewAt" in b && review !== task.next_review_at && (!isDate(review) || review < today)) return fail(res, 400, "Choose today or a future review date.");
+            if (!("nextReviewAt" in b) && (freq !== task.frequency || !review || review < start)) review = addInterval(start < today ? today : start, freq);
+            if (review !== task.next_review_at) { patch.next_review_at = review; log(`set the next review to ${fmtDay(review)}`); }
+            if (task.state === "submitted") { patch.state = "open"; patch.submitted_at = null; }
         }
-        if ("dueDate" in b) {
-            if (task.frequency !== "one_time") return fail(res, 400, "Only one-time tasks have a due date.");
-            if (!isDate(b.dueDate)) return fail(res, 400, "Choose a valid due date.");
-            if (b.dueDate < task.start_date) return fail(res, 400, "The due date can't be before the start date.");
-            if (b.dueDate !== task.due_date) { patch.due_date = b.dueDate; lines.push(`${c.name} changed the due date to ${fmtDay(b.dueDate)}`); }
-        }
+
+        // assignee goes last, so nothing is written to participants if a check above fails
+        let newAssignee = null;
         if ("assignedTo" in b && String(b.assignedTo) !== task.assigned_to) {
             const np = person(c, b.assignedTo);
             if (!np) return fail(res, 400, "Choose a valid assignee.");
             const now = new Date().toISOString();
             const toSelf = np.userId === task.created_by;
+            newAssignee = np.userId;
             patch.assigned_to = np.userId; patch.assigned_to_name = np.name;
             patch.assignee_accepted_at = toSelf ? now : null;
             if (task.state === "submitted") { patch.state = "open"; patch.submitted_at = null; }
-            lines.push(`${c.name} reassigned the task from ${task.assigned_to_name} to ${np.name}`);
+            log(`reassigned the task from ${task.assigned_to_name} to ${np.name}`);
             const old = parts.find((p) => p.user_id === task.assigned_to);
-            if (old && old.role === "assignee") await db.from("task_participants").update({ role: "collaborator" }).eq("task_id", task.id).eq("user_id", old.user_id);
+            if (old && old.role === "assignee") {
+                const { error } = await db.from("task_participants").update({ role: "collaborator" }).eq("task_id", task.id).eq("user_id", old.user_id);
+                if (error) throw error;
+            }
             const ex = parts.find((p) => p.user_id === np.userId);
-            if (ex) await db.from("task_participants").update({ role: toSelf ? "owner" : "assignee", accepted_at: toSelf ? (ex.accepted_at || now) : null }).eq("task_id", task.id).eq("user_id", np.userId);
-            else await db.from("task_participants").insert({ task_id: task.id, user_id: np.userId, role: "assignee", user_name: np.name, accepted_at: null, added_by: c.actorId });
-
-            if (np.userId !== c.actorId) T.tell(c.people, [np.userId], task.id, "A task was assigned to you", `${c.name}: ${patch.title || task.title}`);
+            const { error } = ex
+                ? await db.from("task_participants").update({ role: toSelf ? "owner" : "assignee", accepted_at: toSelf ? (ex.accepted_at || now) : null }).eq("task_id", task.id).eq("user_id", np.userId)
+                : await db.from("task_participants").insert({ task_id: task.id, user_id: np.userId, role: "assignee", user_name: np.name, accepted_at: null, added_by: c.actorId });
+            if (error) throw error;
         }
         if (!lines.length) return fail(res, 400, "Nothing to update.");
 
         const updated = await T.bump(task.id, actorOf(c), lines[lines.length - 1].replace(`${c.name} `, ""), patch);
         const entries = await T.addSystem(task.id, actorOf(c), lines);
         await T.broadcast(task.id, c.companyId, { reason: "updated", entries });
+
+        const title = patch.title || task.title;
+        if (newAssignee && newAssignee !== c.actorId) T.tell(c.people, [newAssignee], task.id, "A task was assigned to you", `${c.name}: ${title}`);
+        const others = [task.created_by, ...parts.map((p) => p.user_id)].filter((id) => id !== c.actorId && id !== newAssignee);
+        T.tell(c.people, others, task.id, "Task updated", `${c.name}: ${title}`);
         reply(res, updated, mine, c, entries, "Task updated.");
     } catch (e) { oops(res, e); }
 }
@@ -485,27 +545,36 @@ export async function removeParticipant(req, res) {
 }
 
 /* ------------------------------ chat ------------------------------ */
+async function signUpload(req, res, prefix) {
+    const name = str(req.body?.name, 150), size = Number(req.body?.size);
+    const ext = (name.split(".").pop() || "").toLowerCase();
+    if (!name || !T.ALLOWED_EXT.has(ext)) return fail(res, 400, "This file type isn't supported.");
+    if (!(size > 0) || size > T.MAX_BYTES) return fail(res, 400, "Files can be up to 15 MB.");
+    const path = `${prefix}${randomUUID()}.${ext}`;
+    const { data, error } = await db.storage.from(T.BUCKET).createSignedUploadUrl(path);
+    if (error) throw error;
+    res.json({ success: true, uploadUrl: data.signedUrl, path });
+}
+
 export async function signAttachment(req, res) {
     try {
         const L = await loadTask(req, res); if (!L) return;
         if (!T.permsOf(L.task, L.mine, req.tctx).canPost) return fail(res, 403, "You can't add files to this task.");
-        const name = str(req.body?.name, 150), size = Number(req.body?.size);
-        const ext = (name.split(".").pop() || "").toLowerCase();
-        if (!name || !T.ALLOWED_EXT.has(ext)) return fail(res, 400, "This file type isn't supported. Use photos, PDF, Word, Excel, PowerPoint, CSV or text files.");
-        if (!(size > 0) || size > T.MAX_BYTES) return fail(res, 400, "Files can be up to 15 MB.");
-        const path = `tasks/${L.task.id}/${randomUUID()}.${ext}`;
-        const { data, error } = await db.storage.from(T.BUCKET).createSignedUploadUrl(path);
-        if (error) throw error;
-        res.json({ success: true, uploadUrl: data.signedUrl, path });
+        await signUpload(req, res, `tasks/${L.task.id}/`);
     } catch (e) { oops(res, e); }
 }
 
-function cleanAttachments(list, taskId) {
+export async function signDraftAttachment(req, res) {
+    try { await signUpload(req, res, draftPrefix(req.tctx)); } catch (e) { oops(res, e); }
+}
+
+function cleanAttachments(list, taskId, allowed = (p) => p.startsWith(`tasks/${taskId}/`)) {
     if (list == null) return [];
     if (!Array.isArray(list) || list.length > T.MAX_FILES) return null;
     const out = [];
     for (const a of list) {
         const path = typeof a?.path === "string" ? a.path : "";
+        if (!allowed(path) || path.includes("..") || path.length > 200) return null;
         if (!path.startsWith(`tasks/${taskId}/`) || path.includes("..") || path.length > 200) return null;
         const w = Math.round(Number(a.width)), h = Math.round(Number(a.height));
         out.push({
