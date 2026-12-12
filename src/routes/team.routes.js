@@ -5,7 +5,7 @@ import { authWriteLimiter, otpLimiter } from "../middleware/rateLimiter.js";
 import {
     getTeam, getActivity, createInvite, resendInvite, revokeInvite, removeMember,
     setMemberRole,
-    getInviteInfo, requestJoinOtp, acceptInvite,
+    getInviteInfo, requestJoinOtp, acceptInvite, deleteRole,
 } from "../controllers/team.controller.js";
 
 const router = Router();
@@ -19,6 +19,7 @@ router.use(requireAuth);
 router.get("/", getTeam);
 router.get("/activity", getActivity);
 router.post("/invites", authWriteLimiter, createInvite);
+router.delete("/roles/:name", authWriteLimiter, deleteRole);
 router.post("/invites/:id/resend", authWriteLimiter, resendInvite);
 router.delete("/invites/:id", authWriteLimiter, revokeInvite);
 router.delete("/members/:userId", authWriteLimiter, removeMember);

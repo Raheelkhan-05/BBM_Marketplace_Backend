@@ -86,10 +86,15 @@ export async function getTeam(req, res) {
             invites = (data || []).map(shapeInvite);
         }
 
-        let customRoles = [];
+        let customRoles = [], customRolesInUse = [];
         if (isAdmin && ctx.teamId) {
-            const { data } = await supabaseAdmin.from("team_roles").select("name").eq("team_id", ctx.teamId).order("name");
-            customRoles = (data || []).map((r) => r.name);
+            const [{ data: roles }, { data: tm }, { data: iv }] = await Promise.all([
+                supabaseAdmin.from("team_roles").select("name").eq("team_id", ctx.teamId).order("name"),
+                supabaseAdmin.from("team_members").select("role_name").eq("team_id", ctx.teamId).not("role_name", "is", null),
+                supabaseAdmin.from("team_invites").select("role_name").eq("team_id", ctx.teamId).eq("status", "pending").not("role_name", "is", null),
+            ]);
+            customRoles = (roles || []).map((r) => r.name);
+            customRolesInUse = [...new Set([...(tm || []), ...(iv || [])].map((r) => r.role_name.toLowerCase()))];
         }
 
         res.json({
@@ -98,9 +103,39 @@ export async function getTeam(req, res) {
             canInvite: isAdmin && onboarded, companyOnboarded: onboarded, sellerEnabled,
             canManageRoles: isOwner,
             limits: { maxMembers: TEAM_MAX_MEMBERS, inviteHours: INVITE_TTL_HOURS },
-            members, invites, customRoles,
+            members, invites, customRoles, customRolesInUse,
         });
     } catch (e) { serverError(res, e, "getTeam"); }
+}
+
+/* ------------------------ DELETE /api/team/roles/:name ------------------------ */
+export async function deleteRole(req, res) {
+    try {
+        const ctx = await requireAdmin(req, res); if (!ctx) return;
+        if (ctx.isMember) return res.status(403).json({ success: false, message: "Only the company owner can delete roles." });
+        if (!ctx.teamId) return res.status(404).json({ success: false, message: "Role not found." });
+
+        const name = String(req.params.name || "").trim();
+        if (!name) return res.status(400).json({ success: false, message: "Role name is required." });
+        const pattern = name.replace(/[\\%_]/g, "\\$&"); // exact, case-insensitive match
+
+        const [{ count: members }, { count: invites }] = await Promise.all([
+            supabaseAdmin.from("team_members").select("id", { count: "exact", head: true })
+                .eq("team_id", ctx.teamId).ilike("role_name", pattern),
+            supabaseAdmin.from("team_invites").select("id", { count: "exact", head: true })
+                .eq("team_id", ctx.teamId).eq("status", "pending").ilike("role_name", pattern),
+        ]);
+        if ((members || 0) + (invites || 0) > 0) {
+            return res.status(409).json({
+                success: false, code: "ROLE_IN_USE",
+                message: "This role is still assigned to someone (or a pending invite). Change them first, then delete it.",
+            });
+        }
+
+        const { error } = await supabaseAdmin.from("team_roles").delete().eq("team_id", ctx.teamId).ilike("name", pattern);
+        if (error) throw error;
+        res.json({ success: true });
+    } catch (e) { serverError(res, e, "deleteRole"); }
 }
 
 /* --------------------------- POST /api/team/invites --------------------------- */
