@@ -160,7 +160,9 @@ export async function broadcastMeta(companyId) {
 export function tell(people, userIds, taskId, title, body) {
     [...new Set(userIds.filter(Boolean).map(String))].forEach((uid) => {
         const role = people.find((p) => p.userId === uid)?.role;
-        const link = role === "salesperson" ? `/sales/tasks/${taskId}` : `/sales/monitor/tasks/${taskId}`;
+        const link = role === "salesperson" ? `/sales/tasks/${taskId}`
+            : role === "admin" ? `/sales/monitor/tasks/${taskId}`
+                : `/sell/dashboard/tasks/${taskId}`;
         Promise.resolve(notifyUser(uid, { type: "task", title, body, link })).catch(() => { /* best effort */ });
     });
 }
