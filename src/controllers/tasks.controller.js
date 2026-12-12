@@ -211,7 +211,8 @@ export async function createTask(req, res) {
         const frequency = T.FREQ_KEYS.includes(b.frequency) ? b.frequency : "one_time";
         const one = frequency === "one_time";
         const today = todayIST();
-        const start = b.startDate ? b.startDate : today;
+        // const start = b.startDate ? b.startDate : today;
+        const start = today; // set by the system, never taken from the request
         if (!isDate(start)) return fail(res, 400, "Choose a valid start date.");
         if (start < today) return fail(res, 400, "The start date can't be in the past.");
         let due = null;
