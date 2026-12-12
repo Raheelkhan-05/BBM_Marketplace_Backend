@@ -64,6 +64,21 @@ export async function getMe(req, res) {
     return res.status(401).json({ success: false, code: "TEAM_ACCESS_REMOVED", message: "You no longer have access to this team. Please contact your team admin." });
   }
 
+  if (ctx.isMember && ctx.role === "custom") {
+    const [{ data: bp }, { data: tm }] = await Promise.all([
+      supabaseAdmin.from("business_profiles").select("*").eq("user_id", companyId).maybeSingle(),
+      supabaseAdmin.from("team_members").select("role_name").eq("user_id", ctx.actorId).maybeSingle(),
+    ]);
+    return res.json({
+      success: true,
+      profile: { ...profile, phone: null, email: null },
+      businessProfile: bp ? { display_name: bp.display_name, trade_name: bp.trade_name, legal_name: bp.legal_name, logo_url: bp.logo_url } : null,
+      shop_slug: null, seller_status: null, sellerLocation: null,
+      notificationChannel: channelTokenFor(ctx.actorId),
+      team: { id: ctx.teamId, role: ctx.role, roleName: tm?.role_name || null, isAdmin: false, isOwner: false, actorId: ctx.actorId, actor },
+    });
+  }
+
   const [sellerResult, businessResult] = await Promise.allSettled([
     supabase
       .from("seller_profiles")

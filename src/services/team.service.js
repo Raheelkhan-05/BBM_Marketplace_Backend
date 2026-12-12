@@ -11,6 +11,14 @@ export const INVITE_TTL_HOURS = Number(process.env.TEAM_INVITE_TTL_HOURS) || 48;
 
 const PHONE_RE = /^[6-9]\d{9}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const RESERVED = new Set(["owner", "admin", "administrator", "superadmin", "member", "teammember", "salesperson", "sales", "custom", "dispatcher", "user", "buyer", "seller"]);
+
+export function cleanRoleName(raw) {
+    const name = String(raw ?? "").replace(/\s+/g, " ").trim();
+    if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N} &/-]{1,29}$/u.test(name)) return null;
+    const key = name.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, "");
+    return RESERVED.has(key) || RESERVED.has(key.replace(/s$/, "")) ? null : name;
+}
 
 // Who belongs to a company (owner + members), with names. Used for audit logs.
 export async function describeCompany(companyId) {
@@ -241,8 +249,8 @@ export async function releaseStubContact(channel, value, keepId = null) {
 
 
 // Returns true only if the message was actually handed to a provider.
-export async function deliverInvite({ channel, value, link, companyName, inviterName, role = "member" }) {
-    const as = role === "salesperson" ? " as a salesperson" : "";
+export async function deliverInvite({ channel, value, link, roleName, companyName, inviterName, role = "member" }) {
+    const as = role === "salesperson" ? " as a salesperson" : role === "custom" ? ` as ${roleName}` : "";
     try {
         if (channel === "phone") {
             await sendOrderUpdateWhatsApp({
@@ -254,7 +262,7 @@ export async function deliverInvite({ channel, value, link, companyName, inviter
             return true;
         }
         if (typeof mail.sendTeamInviteEmail === "function") {
-            await mail.sendTeamInviteEmail({ to: value, companyName, inviterName, link, hours: INVITE_TTL_HOURS, role });
+            await mail.sendTeamInviteEmail({ to: value, companyName, inviterName, link, hours: INVITE_TTL_HOURS, role, roleName });
             return true;
         }
         console.warn("[team] mail.service has no sendTeamInviteEmail — invite not emailed");

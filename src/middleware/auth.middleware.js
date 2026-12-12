@@ -10,6 +10,7 @@ const SALES_ALLOWED = [
   /^\/api\/tasks(\/|$)/, /^\/api\/notifications(\/|$)/,
 ];
 const SALES_READONLY = [/^\/api\/team$/];
+const TASKS_ONLY_ALLOWED = [/^\/api\/auth\/me$/, /^\/api\/tasks(\/|$)/, /^\/api\/notifications(\/|$)/];
 
 const pathOf = (req) => String(req.originalUrl || req.url || "").split("?")[0].replace(/\/+$/, "");
 const salesAllowed = (req) => {
@@ -18,9 +19,17 @@ const salesAllowed = (req) => {
   return req.method === "GET" && SALES_READONLY.some((re) => re.test(p));
 };
 
-async function isSalesperson(actorId) {
+async function restrictedRole(actorId) {
   const ctx = await getTeamContext(actorId);
-  return ctx.isMember && ctx.role === "salesperson";
+  return ctx.isMember && ["salesperson", "custom"].includes(ctx.role) ? ctx.role : null;
+}
+
+// true = act as the logged-in person, never as the company owner
+async function usesOwnIdentity(req, actorId) {
+  const p = pathOf(req);
+  if (/^\/api\/tasks(\/|$)/.test(p)) return true;
+  const limited = await restrictedRole(actorId);
+  return limited === "custom" || (limited === "salesperson" && /^\/api\/notifications(\/|$)/.test(p));
 }
 
 // These routes act as the logged-in person, never as the company owner.
@@ -73,8 +82,12 @@ export async function requireAuth(req, res, next) {
     if (!profile) return res.status(401).json({ success: false, message: "Invalid or expired session." });
     if (res.headersSent) return;
 
-    if (!salesAllowed(req) && (await isSalesperson(actorId))) {
+    const limited = await restrictedRole(actorId);
+    if (limited === "salesperson" && !salesAllowed(req)) {
       return res.status(403).json({ success: false, code: "SALES_ONLY", message: "Your account can only use the sales workspace." });
+    }
+    if (limited === "custom" && !TASKS_ONLY_ALLOWED.some((re) => re.test(pathOf(req)))) {
+      return res.status(403).json({ success: false, code: "TASKS_ONLY", message: "Your account can only use Tasks." });
     }
     return next();
   } catch (err) {
@@ -98,7 +111,7 @@ export async function optionalAuth(req, res, next) {
 
   try {
     await applyTeamContext(req, res);
-    if (await isSalesperson(actorId)) { req.user = null; req.actor = undefined; }
+    if (await restrictedRole(actorId)) { req.user = null; req.actor = undefined; }
   } catch (err) {
     console.error("[optionalAuth] team context failed:", err?.message || err);
     return res.status(503).json({ success: false, message: "Couldn't verify your session. Please try again." });

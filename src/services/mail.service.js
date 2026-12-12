@@ -118,15 +118,18 @@ export async function sendBusinessVerifiedEmail(toEmail, businessName) {
 }
 
 // Team mode: invitation to join a company's team. Called by services/team.service.js (deliverInvite).
-export async function sendTeamInviteEmail({ to, companyName, inviterName, link, hours, role = "member" }) {
+export async function sendTeamInviteEmail({ to, companyName, inviterName, link, hours, role = "member", roleName }) {
   if (!to) return;
   const isSales = role === "salesperson";
   const company = esc(companyName || "a company");
   const inviter = esc(inviterName || "A colleague");
-  const roleText = isSales ? "a salesperson" : "a team member";
-  const about = isSales
-    ? `You'll get your own sales workspace for <strong>${company}</strong>, where you see and add only your own customers. Marketplace, orders and chats are not part of this role.`
-    : `You'll work inside the company's account with the same access as the company, and the team admin can see the actions team members take.`;
+  const isCustom = role === "custom";
+  const roleText = isSales ? "a salesperson" : isCustom ? esc(roleName) : "a team member";
+  const about = isCustom
+    ? `You'll be able to use the company's <strong>Tasks</strong> module.`
+    : isSales
+      ? `You'll get your own sales workspace for <strong>${company}</strong>, where you see and add only your own customers. Marketplace, orders and chats are not part of this role.`
+      : `You'll work inside the company's account with the same access as the company, and the team admin can see the actions team members take.`;
 
   const html = shell(
     isSales ? `Join ${company} as a salesperson on BBM` : `Join ${company}'s team on BBM`,
