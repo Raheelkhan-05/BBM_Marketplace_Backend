@@ -7,10 +7,9 @@ import {
     TEAM_MAX_MEMBERS, INVITE_TTL_HOURS,
     normalizeContact, maskContact, getTeamContext, invalidateTeamContext, ensureTeam,
     isCompanyOnboarded, companyNameOf, contactConflict, newInviteToken, hashToken, enrichStoredRows,
-    inviteExpiry, inviteLink, deliverInvite, logActivity, releaseStubContact, cleanRoleName, rememberRole,
+    inviteExpiry, inviteLink, deliverInvite, logActivity, releaseStubContact,
 } from "../services/team.service.js";
 import { getIO } from "../socket/io.js";
-
 import { unassignCustomersOf } from "../services/salesSync.service.js";
 
 const AUTH_JWT_SECRET = process.env.AUTH_JWT_SECRET;
@@ -40,7 +39,7 @@ const shapeInvite = (i) => ({
     id: i.id, channel: i.channel, value: i.value, maskedValue: maskContact(i.channel, i.value),
     status: i.expires_at < new Date().toISOString() && i.status === "pending" ? "expired" : i.status,
     expiresAt: i.expires_at, createdAt: i.created_at,
-    role: i.role || "member", roleName: i.role_name || null,
+    role: i.role || "member"
 });
 
 /* ------------------------------- GET /api/team ------------------------------- */
@@ -61,7 +60,7 @@ export async function getTeam(req, res) {
         let memberRows = [];
         if (ctx.teamId) {
             const { data } = await supabaseAdmin
-                .from("team_members").select("user_id, role, role_name, joined_at").eq("team_id", ctx.teamId).order("joined_at");
+                .from("team_members").select("user_id, role, joined_at").eq("team_id", ctx.teamId).order("joined_at");
             memberRows = data || [];
         } else {
             memberRows = [{ user_id: actorId, role: "admin", joined_at: null }];
@@ -71,7 +70,7 @@ export async function getTeam(req, res) {
         const pById = new Map((profs || []).map((p) => [p.id, p]));
 
         const members = memberRows.map((m) => ({
-            userId: m.user_id, role: m.role, roleName: m.role_name || null, joinedAt: m.joined_at,
+            userId: m.user_id, role: m.role, joinedAt: m.joined_at,
             name: pById.get(m.user_id)?.name || null,
             phone: pById.get(m.user_id)?.phone || null,
             email: pById.get(m.user_id)?.email || null,
@@ -81,20 +80,9 @@ export async function getTeam(req, res) {
         let invites = [];
         if (isAdmin && ctx.teamId) {
             const { data } = await supabaseAdmin
-                .from("team_invites").select("id, channel, value, status, expires_at, created_at, role, role_name")
+                .from("team_invites").select("id, channel, value, status, expires_at, created_at, role")
                 .eq("team_id", ctx.teamId).eq("status", "pending").order("created_at", { ascending: false });
             invites = (data || []).map(shapeInvite);
-        }
-
-        let customRoles = [], customRolesInUse = [];
-        if (isAdmin && ctx.teamId) {
-            const [{ data: roles }, { data: tm }, { data: iv }] = await Promise.all([
-                supabaseAdmin.from("team_roles").select("name").eq("team_id", ctx.teamId).order("name"),
-                supabaseAdmin.from("team_members").select("role_name").eq("team_id", ctx.teamId).not("role_name", "is", null),
-                supabaseAdmin.from("team_invites").select("role_name").eq("team_id", ctx.teamId).eq("status", "pending").not("role_name", "is", null),
-            ]);
-            customRoles = (roles || []).map((r) => r.name);
-            customRolesInUse = [...new Set([...(tm || []), ...(iv || [])].map((r) => r.role_name.toLowerCase()))];
         }
 
         res.json({
@@ -103,39 +91,9 @@ export async function getTeam(req, res) {
             canInvite: isAdmin && onboarded, companyOnboarded: onboarded, sellerEnabled,
             canManageRoles: isOwner,
             limits: { maxMembers: TEAM_MAX_MEMBERS, inviteHours: INVITE_TTL_HOURS },
-            members, invites, customRoles, customRolesInUse,
+            members, invites,
         });
     } catch (e) { serverError(res, e, "getTeam"); }
-}
-
-/* ------------------------ DELETE /api/team/roles/:name ------------------------ */
-export async function deleteRole(req, res) {
-    try {
-        const ctx = await requireAdmin(req, res); if (!ctx) return;
-        if (ctx.isMember) return res.status(403).json({ success: false, message: "Only the company owner can delete roles." });
-        if (!ctx.teamId) return res.status(404).json({ success: false, message: "Role not found." });
-
-        const name = String(req.params.name || "").trim();
-        if (!name) return res.status(400).json({ success: false, message: "Role name is required." });
-        const pattern = name.replace(/[\\%_]/g, "\\$&"); // exact, case-insensitive match
-
-        const [{ count: members }, { count: invites }] = await Promise.all([
-            supabaseAdmin.from("team_members").select("id", { count: "exact", head: true })
-                .eq("team_id", ctx.teamId).ilike("role_name", pattern),
-            supabaseAdmin.from("team_invites").select("id", { count: "exact", head: true })
-                .eq("team_id", ctx.teamId).eq("status", "pending").ilike("role_name", pattern),
-        ]);
-        if ((members || 0) + (invites || 0) > 0) {
-            return res.status(409).json({
-                success: false, code: "ROLE_IN_USE",
-                message: "This role is still assigned to someone (or a pending invite). Change them first, then delete it.",
-            });
-        }
-
-        const { error } = await supabaseAdmin.from("team_roles").delete().eq("team_id", ctx.teamId).ilike("name", pattern);
-        if (error) throw error;
-        res.json({ success: true });
-    } catch (e) { serverError(res, e, "deleteRole"); }
 }
 
 /* --------------------------- POST /api/team/invites --------------------------- */
@@ -144,9 +102,7 @@ export async function createInvite(req, res) {
         const ctx = await requireAdmin(req, res); if (!ctx) return;
         const parsed = normalizeContact(req.body?.value ?? req.body?.identifier);
         const role = req.body?.role === undefined ? "member" : req.body.role;
-        if (!["member", "salesperson", "custom"].includes(role)) return res.status(400).json({ success: false, message: "Invalid role." });
-        let roleName = role === "custom" ? cleanRoleName(req.body?.roleName) : null;
-        if (role === "custom" && !roleName) return res.status(400).json({ success: false, message: "Enter a role name of 2-30 characters that isn't a reserved word like Admin or Member." });
+        if (role !== "member" && role !== "salesperson") return res.status(400).json({ success: false, message: "Invalid role." });
 
         if (!parsed) return res.status(400).json({ success: false, message: "Enter a valid 10-digit mobile number or email address." });
 
@@ -178,12 +134,11 @@ export async function createInvite(req, res) {
             .eq("team_id", teamId).eq("channel", parsed.channel).eq("value", parsed.value)
             .eq("status", "pending").lt("expires_at", new Date().toISOString());
 
-        if (roleName) roleName = await rememberRole(teamId, roleName);
         const token = newInviteToken();
         const { data: invite, error } = await supabaseAdmin.from("team_invites").insert({
-            team_id: teamId, channel: parsed.channel, value: parsed.value, role: role, role_name: roleName,
+            team_id: teamId, channel: parsed.channel, value: parsed.value, role: role,
             token_hash: hashToken(token), invited_by: actorIdOf(req), expires_at: inviteExpiry(),
-        }).select("id, channel, value, status, expires_at, created_at, role, role_name").single();
+        }).select("id, channel, value, status, expires_at, created_at, role").single();
         if (error) {
             if (error.code === "23505") {
                 return res.status(409).json({ success: false, code: "INVITE_PENDING", message: "An invite is already pending for this contact. Resend or revoke it from the list." });
@@ -193,7 +148,7 @@ export async function createInvite(req, res) {
 
         const link = inviteLink(token);
         const companyName = await companyNameOf(ctx.companyId);
-        const delivered = await deliverInvite({ ...parsed, link, companyName, inviterName: me?.name, role, roleName });
+        const delivered = await deliverInvite({ ...parsed, link, companyName, inviterName: me?.name, role });
 
         await logActivity({
             teamId, actorId: actorIdOf(req), actorRole: "admin", category: "team", action: "team.invite_sent",
@@ -226,7 +181,7 @@ export async function resendInvite(req, res) {
         const { data: updated, error } = await supabaseAdmin.from("team_invites")
             .update({ token_hash: hashToken(token), status: "pending", expires_at: inviteExpiry(), role })
             .eq("id", inv.id).in("status", ["pending", "expired"])
-            .select("id, channel, value, status, expires_at, created_at, role, role_name").maybeSingle();
+            .select("id, channel, value, status, expires_at, created_at, role").maybeSingle();
         if (error) throw error;
         if (!updated) return res.status(400).json({ success: false, message: "This invite can't be resent." });
 
@@ -235,7 +190,7 @@ export async function resendInvite(req, res) {
             companyNameOf(ctx.companyId),
             supabaseAdmin.from("profiles").select("name").eq("id", ctx.companyId).maybeSingle(),
         ]);
-        const delivered = await deliverInvite({ channel: inv.channel, value: inv.value, link, companyName, inviterName: me?.name, role, roleName: inv.role_name });
+        const delivered = await deliverInvite({ channel: inv.channel, value: inv.value, link, companyName, inviterName: me?.name, role });
 
         await logActivity({
             teamId: ctx.teamId, actorId: actorIdOf(req), actorRole: "admin", category: "team", action: "team.invite_resent",
@@ -316,20 +271,21 @@ export async function setMemberRole(req, res) {
             return res.status(403).json({ success: false, code: "OWNER_ONLY", message: "Only the company owner can change roles." });
         }
         const role = req.body?.role;
-        if (!["admin", "member", "salesperson", "custom"].includes(role)) return res.status(400).json({ success: false, message: "Invalid role." });
-        let roleName = role === "custom" ? cleanRoleName(req.body?.roleName) : null;
-        if (role === "custom" && !roleName) return res.status(400).json({ success: false, message: "Enter a valid role name that isn't a reserved word." });
+        if (role !== "admin" && role !== "member" && role !== "salesperson") {
+            return res.status(400).json({ success: false, message: "Invalid role." });
+        }
         const targetId = req.params.userId;
         if (!ctx.teamId) return res.status(404).json({ success: false, message: "Member not found." });
-        if (targetId === ctx.companyId) return res.status(400).json({ success: false, message: "The company owner's role can't be changed." });
+        if (targetId === ctx.companyId) {
+            return res.status(400).json({ success: false, message: "The company owner's role can't be changed." });
+        }
 
-        const { data: row } = await supabaseAdmin.from("team_members").select("id, role, role_name")
+        const { data: row } = await supabaseAdmin.from("team_members").select("id, role")
             .eq("team_id", ctx.teamId).eq("user_id", targetId).maybeSingle();
         if (!row) return res.status(404).json({ success: false, message: "Member not found." });
-        if (roleName) roleName = await rememberRole(ctx.teamId, roleName);
-        if (row.role === role && (row.role_name || null) === roleName) return res.json({ success: true, role });
+        if (row.role === role) return res.json({ success: true, role });
 
-        const { error } = await supabaseAdmin.from("team_members").update({ role, role_name: roleName }).eq("id", row.id);
+        const { error } = await supabaseAdmin.from("team_members").update({ role }).eq("id", row.id);
         if (error) throw error;
         invalidateTeamContext(targetId);
 
@@ -338,7 +294,7 @@ export async function setMemberRole(req, res) {
         await logActivity({
             teamId: ctx.teamId, actorId: actorIdOf(req), actorRole: "admin", category: "team",
             action: role === "admin" ? "team.member_promoted" : "team.member_demoted",
-            label: role === "admin" ? `Made ${who} a team admin` : role === "salesperson" ? `Made ${who} a salesperson` : role === "custom" ? `Made ${who} ${roleName}` : `Changed ${who} to a regular member`,
+            label: role === "admin" ? `Made ${who} a team admin` : role === "salesperson" ? `Made ${who} a salesperson` : `Changed ${who} to a regular member`,
             entityType: "member", entityId: targetId, ip: ipOf(req),
         });
         if (row.role === "salesperson" && role !== "salesperson") await unassignCustomersOf(targetId, ctx.companyId);
@@ -402,7 +358,7 @@ export async function getInviteInfo(req, res) {
         res.json({
             success: true, companyName: await companyNameOf(team.owner_id),
             channel: inv.channel, maskedValue: maskContact(inv.channel, inv.value), expiresAt: inv.expires_at,
-            role: inv.role || "member", roleName: inv.role_name || null,
+            role: inv.role || "member",
         });
     } catch (e) { serverError(res, e, "getInviteInfo"); }
 }
@@ -523,11 +479,6 @@ export async function acceptInvite(req, res) {
             const [s, m] = ACCEPT_ERRORS[(rpcErr.message || "").trim()] || [500, "Couldn't join the team. Please try again."];
             if (s === 500) console.error("[team] accept rpc failed:", rpcErr);
             return res.status(s).json({ success: false, message: m });
-        }
-        if (inv.role === "custom") {
-            const mine = { user_id: prof.id, team_id: joined.r_team_id };
-            const { error } = await supabaseAdmin.from("team_members").update({ role: "custom", role_name: inv.role_name }).match(mine);
-            if (error) { await supabaseAdmin.from("team_members").delete().match(mine); throw error; } // never leave wider access
         }
         invalidateTeamContext(prof.id);
 
