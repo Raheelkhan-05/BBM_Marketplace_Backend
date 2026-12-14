@@ -39,6 +39,7 @@ import adminPaymentsRoutes from "./routes/adminPayments.routes.js";
 import sellerCustomersRoutes from "./routes/sellerCustomers.routes.js";
 import adminFinanceRoutes from "./routes/adminFinance.routes.js";
 import teamRoutes from "./routes/team.routes.js";
+import rolesRoutes from "./routes/roles.routes.js";
 import adminSellerListingsRoutes from "./routes/adminSellerListings.routes.js";
 import salesRoutes from "./routes/sales.routes.js";
 import { impersonationGuard } from "./middleware/impersonationGuard.middleware.js";
@@ -176,6 +177,7 @@ export function createApp() {
   app.use("/api/help", helpRoutes);
   app.use("/api/transport-library", transportLibraryRoutes);
   app.use("/api/order-transport", orderTransportRoutes);
+  app.use("/api/team/roles", rolesRoutes);
   app.use("/api/team", teamRoutes);
   app.use("/api/sales-monitor", salesMonitorRoutes);
   app.use("/api/sales-chat", salesChatRoutes);

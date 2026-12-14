@@ -75,6 +75,13 @@ export async function getMe(req, res) {
   const seller = sellerResult.status === "fulfilled" ? sellerResult.value.data : null;
   const businessProfile = businessResult.status === "fulfilled" ? businessResult.value.data : null;
 
+  let custom = null;
+  if (ctx.isMember && ctx.role === "member") {
+    const { data, error: rErr } = await supabaseAdmin.from("team_members").select("team_roles(name, permissions)").eq("user_id", ctx.actorId).maybeSingle();
+    if (rErr) return res.status(503).json({ success: false, message: "Couldn't load your account. Please try again." });
+    custom = data?.team_roles || null;
+  }
+
   return res.json({
     success: true,
     profile,
@@ -82,8 +89,7 @@ export async function getMe(req, res) {
     notificationChannel: channelTokenFor(companyId),
     shop_slug: seller?.shop_slug ?? null,
     seller_status: seller?.status ?? null,
-    // team: ctx.teamId ? { id: ctx.teamId, role: ctx.role, isAdmin: ctx.isAdmin, isOwner: !ctx.isMember, actorId: ctx.actorId } : null,
-    team: ctx.teamId ? { id: ctx.teamId, role: ctx.role, isAdmin: ctx.isAdmin, isOwner: !ctx.isMember, actorId: ctx.actorId, actor } : null,
+    team: ctx.teamId ? { id: ctx.teamId, role: ctx.role, isAdmin: ctx.isAdmin, isOwner: !ctx.isMember, actorId: ctx.actorId, actor, roleName: custom?.name || null, permissions: custom?.permissions || null } : null,
     sellerLocation: seller
       ? {
         city: seller.city ?? null,

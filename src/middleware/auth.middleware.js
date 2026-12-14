@@ -2,6 +2,7 @@ import jwt from "jsonwebtoken";
 import { supabaseAdmin } from "../config/supabase.js";
 import { applyTeamContext } from "./teamContext.middleware.js";
 import { getTeamContext } from "../services/team.service.js";
+import { roleAllows } from "./rolePermissions.js";
 
 const AUTH_JWT_SECRET = process.env.AUTH_JWT_SECRET;
 
@@ -75,6 +76,10 @@ export async function requireAuth(req, res, next) {
 
     if (!salesAllowed(req) && (await isSalesperson(actorId))) {
       return res.status(403).json({ success: false, code: "SALES_ONLY", message: "Your account can only use the sales workspace." });
+    }
+
+    if (!(await roleAllows(req, actorId))) {
+      return res.status(403).json({ success: false, code: "ROLE_FORBIDDEN", message: "Your role doesn't allow this." });
     }
     return next();
   } catch (err) {

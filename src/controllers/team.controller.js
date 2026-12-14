@@ -134,10 +134,16 @@ export async function createInvite(req, res) {
             .eq("team_id", teamId).eq("channel", parsed.channel).eq("value", parsed.value)
             .eq("status", "pending").lt("expires_at", new Date().toISOString());
 
+        const roleId = role === "member" ? req.body?.roleId || null : null;
+        if (roleId) {
+            const { data: found } = await supabaseAdmin.from("team_roles").select("id").eq("id", roleId).eq("team_id", teamId).maybeSingle();
+            if (!found) return res.status(400).json({ success: false, message: "That role no longer exists." });
+        }
+
         const token = newInviteToken();
         const { data: invite, error } = await supabaseAdmin.from("team_invites").insert({
             team_id: teamId, channel: parsed.channel, value: parsed.value, role: role,
-            token_hash: hashToken(token), invited_by: actorIdOf(req), expires_at: inviteExpiry(),
+            token_hash: hashToken(token), invited_by: actorIdOf(req), expires_at: inviteExpiry(), custom_role_id: roleId,
         }).select("id, channel, value, status, expires_at, created_at, role").single();
         if (error) {
             if (error.code === "23505") {
@@ -355,10 +361,16 @@ export async function getInviteInfo(req, res) {
         if (state !== "ok") { const [s, m] = STATE_MSG[state]; return res.status(s).json({ success: false, code: state, message: m }); }
         const { data: team } = await supabaseAdmin.from("teams").select("owner_id").eq("id", inv.team_id).maybeSingle();
         if (!team) return res.status(404).json({ success: false, code: "invalid", message: STATE_MSG.invalid[1] });
+        let roleName = null;
+        if (inv.custom_role_id) {
+            const { data: r } = await supabaseAdmin.from("team_roles").select("name").eq("id", inv.custom_role_id).maybeSingle();
+            roleName = r?.name || null;
+        }
         res.json({
             success: true, companyName: await companyNameOf(team.owner_id),
             channel: inv.channel, maskedValue: maskContact(inv.channel, inv.value), expiresAt: inv.expires_at,
             role: inv.role || "member",
+            roleName,
         });
     } catch (e) { serverError(res, e, "getInviteInfo"); }
 }
@@ -480,6 +492,13 @@ export async function acceptInvite(req, res) {
             if (s === 500) console.error("[team] accept rpc failed:", rpcErr);
             return res.status(s).json({ success: false, message: m });
         }
+
+        if (inv.custom_role_id) {
+            const mine = { user_id: prof.id, team_id: joined.r_team_id };
+            const { error } = await supabaseAdmin.from("team_members").update({ custom_role_id: inv.custom_role_id }).match(mine);
+            if (error) { await supabaseAdmin.from("team_members").delete().match(mine); throw error; }
+        }
+
         invalidateTeamContext(prof.id);
 
         const companyName = await companyNameOf(joined.r_owner_id);
