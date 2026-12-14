@@ -126,7 +126,6 @@ export function createApp() {
   app.get("/api/my-ip", async (req, res) => {
     const response = await fetch("https://api.ipify.org?format=json");
     const data = await response.json();
-
     res.json({
       ip: data.ip
     });
