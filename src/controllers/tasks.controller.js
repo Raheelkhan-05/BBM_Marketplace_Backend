@@ -6,7 +6,7 @@ import { supabaseAdmin as db } from "../config/supabase.js";
 import { getTeamContext } from "../services/team.service.js";
 import { isUuid } from "../services/rfqValidation.js";
 import * as T from "../services/tasks.service.js";
-import { notifyTaskPeople } from "../services/taskNotify.service.js";
+import { notifyTaskPeople, notifyTaskEvent } from "../services/taskNotify.service.js";
 import { emitToUser } from "../services/realtimeBroadcast.js";
 
 const { str, text, isDate, todayIST, addInterval, fmtDay } = T;
@@ -416,7 +416,7 @@ export async function patchTask(req, res) {
                 ? await db.from("task_participants").update({ role: toSelf ? "owner" : "assignee", accepted_at: toSelf ? (ex.accepted_at || now) : null }).eq("task_id", task.id).eq("user_id", np.userId)
                 : await db.from("task_participants").insert({ task_id: task.id, user_id: np.userId, role: "assignee", user_name: np.name, accepted_at: null, added_by: c.actorId });
             if (error) throw error;
-            notifyTaskPeople({ ...task, title: patch.title || task.title }, [np.userId], c);
+            notifyTaskPeople({ ...task, title: patch.title || task.title, assigned_to: np.userId }, [np.userId], c);
         }
         if (!lines.length) return fail(res, 400, "Nothing to update.");
 
@@ -443,6 +443,7 @@ export async function actTask(req, res) {
         const people = c.people;
         const taskLabel = `${c.name}: ${task.title}`;
         let patch = {}, line = "", preview = "", mineAfter = mine;
+        let wa = null; // WhatsApp alert sent after the change is saved: { to: [userIds], head, line }
         const deny = (m, s = 403) => fail(res, s, m);
 
         switch (action) {
@@ -454,7 +455,11 @@ export async function actTask(req, res) {
                 if (task.assigned_to === c.actorId) {
                     patch.assignee_accepted_at = now;
                     line = `${c.name} accepted the task and started working on it`;
-                } else line = `${c.name} joined the task as a collaborator`;
+                    wa = { to: [task.created_by], head: "TASK ACCEPTED", line: `*${c.name}* accepted your task and started working on it.` };
+                } else {
+                    line = `${c.name} joined the task as a collaborator`;
+                    wa = { to: [task.created_by], head: "TASK JOINED", line: `*${c.name}* joined your task as a collaborator.` };
+                }
                 T.tell(people, [task.created_by], task.id, "Task accepted", taskLabel);
                 break;
             }
@@ -463,18 +468,21 @@ export async function actTask(req, res) {
                 patch = { state: "submitted", submitted_at: now };
                 line = `${c.name} submitted the task for review`;
                 T.tell(people, [task.created_by], task.id, "Task submitted for your review", taskLabel);
+                wa = { to: [task.created_by], head: "TASK SUBMITTED FOR REVIEW", line: `*${c.name}* submitted a task for your review.` };
                 break;
             case "complete":
                 if (!perms.canComplete) return deny("Only the task owner can mark it completed.");
                 patch = { state: "completed", completed_at: now, completed_by: c.actorId };
                 line = task.state === "submitted" ? `${c.name} reviewed the submission and marked the task as completed` : `${c.name} marked the task as completed`;
                 if (task.assigned_to !== c.actorId) T.tell(people, [task.assigned_to], task.id, "Task completed", taskLabel);
+                wa = { to: [task.assigned_to], head: "TASK COMPLETED", line: `*${c.name}* marked a task as completed.` };
                 break;
             case "send_back":
                 if (!perms.canSendBack) return deny("There's no submission to send back.", 409);
                 patch = { state: "open", submitted_at: null };
                 line = `${c.name} sent the task back for more work`;
                 T.tell(people, [task.assigned_to], task.id, "Task sent back to you", taskLabel);
+                wa = { to: [task.assigned_to], head: "TASK SENT BACK", line: `*${c.name}* sent a task back to you for more work.` };
                 break;
             case "reopen": {
                 if (!perms.canReopen) return deny("Only the owner can reopen a completed task.");
@@ -482,6 +490,7 @@ export async function actTask(req, res) {
                 if (task.frequency !== "one_time" && (!task.next_review_at || task.next_review_at < todayIST())) patch.next_review_at = addInterval(todayIST(), task.frequency);
                 line = `${c.name} reopened the task`;
                 if (task.assigned_to !== c.actorId) T.tell(people, [task.assigned_to], task.id, "Task reopened", taskLabel);
+                wa = { to: [task.assigned_to], head: "TASK REOPENED", line: `*${c.name}* reopened a task.` };
                 break;
             }
             case "review": {
@@ -502,6 +511,7 @@ export async function actTask(req, res) {
         const updated = await T.bump(task.id, actorOf(c), preview, patch);
         const entries = await T.addSystem(task.id, actorOf(c), [line]);
         await T.broadcast(task.id, c.companyId, { reason: action, entries });
+        if (wa) notifyTaskEvent(task, wa.to, c, { head: wa.head, line: wa.line, kind: `task_${action}` });
         reply(res, updated, mineAfter, c, entries, action === "accept" ? "You're on it." : "Done.");
     } catch (e) { oops(res, e); }
 }

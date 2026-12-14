@@ -23,12 +23,31 @@ async function send(userId, companyId, taskId, kind, head, lines) {
 export function notifyTaskPeople(task, userIds, c) {
     for (const uid of new Set(userIds.map(String))) {
         const self = uid === c.actorId;
-        send(uid, task.company_id, task.id, "task_added", self ? "NEW TASK FOR YOU" : "ADDED TO A TASK", [
-            self ? "You created a task for yourself." : `*${clean(c.name)}* added you to a task.`,
+        const assigned = !self && uid === String(task.assigned_to);
+        const head = self ? "NEW TASK FOR YOU" : assigned ? "NEW TASK ASSIGNED TO YOU" : "ADDED TO A TASK";
+        const first = self
+            ? "You created a task for yourself."
+            : assigned
+                ? `*${clean(c.name)}* assigned a task to you.`
+                : `*${clean(c.name)}* added you to a task.`;
+        send(uid, task.company_id, task.id, "task_added", head, [
+            first,
             `*Task:* ${clean(task.title)}`,
             `*Priority:* ${task.priority}`,
             task.due_date && `*Due:* ${task.due_date.split("-").reverse().join("-")}`,
         ]).catch((e) => console.error("[task wa] added failed:", e.message));
+    }
+}
+
+// Instant message for a status change (accepted, submitted, completed, sent back, reopened).
+// Never messages the person who made the change. Never blocks the request.
+export function notifyTaskEvent(task, userIds, c, { head, line, kind = "task_event" }) {
+    for (const uid of new Set(userIds.filter(Boolean).map(String))) {
+        if (uid === c.actorId) continue;
+        send(uid, task.company_id, task.id, kind, head, [
+            line,
+            `*Task:* ${clean(task.title)}`,
+        ]).catch((e) => console.error("[task wa] event failed:", e.message));
     }
 }
 
