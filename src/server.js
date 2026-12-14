@@ -15,6 +15,7 @@ import { startGroupBannerWatcher } from "./services/groupBanners.service.js";
 import { startAiBannerWorker } from "./services/aiBanners.service.js";
 import { shutdownAnalytics } from "./services/analytics.service.js";
 import { registerSalesChatSocket } from "./services/salesChat.service.js";
+import { registerTaskSocket, startTaskWhatsappScheduler } from "./services/taskNotify.service.js";
 import { startSalesChatReminderScheduler } from "./services/salesChatReminder.service.js";
 
 
@@ -66,6 +67,7 @@ async function start() {
   setIO(io);
   registerChatSocket(io);
   registerSalesChatSocket(io);
+  registerTaskSocket(io);
 
 
   httpServer.listen(PORT, () => {
@@ -83,6 +85,8 @@ startSettlementScheduler();
 startPaymentScheduler();
 
 startSalesChatReminderScheduler();
+
+startTaskWhatsappScheduler();
 
 // Home page group banners: finds new product groups every 30 min and notifies admins.
 // Safe on several processes: new groups are claimed atomically before anyone is notified.

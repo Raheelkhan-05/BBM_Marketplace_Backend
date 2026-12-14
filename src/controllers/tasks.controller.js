@@ -6,6 +6,8 @@ import { supabaseAdmin as db } from "../config/supabase.js";
 import { getTeamContext } from "../services/team.service.js";
 import { isUuid } from "../services/rfqValidation.js";
 import * as T from "../services/tasks.service.js";
+import { notifyTaskPeople } from "../services/taskNotify.service.js";
+import { emitToUser } from "../services/realtimeBroadcast.js";
 
 const { str, text, isDate, todayIST, addInterval, fmtDay } = T;
 const NIL = "00000000-0000-0000-0000-000000000000";
@@ -260,6 +262,7 @@ export async function createTask(req, res) {
         await T.broadcast(task.id, c.companyId, { reason: "created", entries });
         if (!self) T.tell(c.people, [assignee.userId], task.id, "New task assigned to you", `${c.name}: ${title}`);
         T.tell(c.people, collabs.map((p) => p.userId), task.id, "You were added to a task", `${c.name}: ${title}`);
+        notifyTaskPeople(task, [assignee.userId, ...collabs.map((p) => p.userId)], c);
         res.json({ success: true, task: T.taskDto(task), message: "Task created." });
     } catch (e) { oops(res, e); }
 }
@@ -413,6 +416,7 @@ export async function patchTask(req, res) {
                 ? await db.from("task_participants").update({ role: toSelf ? "owner" : "assignee", accepted_at: toSelf ? (ex.accepted_at || now) : null }).eq("task_id", task.id).eq("user_id", np.userId)
                 : await db.from("task_participants").insert({ task_id: task.id, user_id: np.userId, role: "assignee", user_name: np.name, accepted_at: null, added_by: c.actorId });
             if (error) throw error;
+            notifyTaskPeople({ ...task, title: patch.title || task.title }, [np.userId], c);
         }
         if (!lines.length) return fail(res, 400, "Nothing to update.");
 
@@ -520,6 +524,7 @@ export async function addParticipant(req, res) {
         await T.broadcast(task.id, c.companyId, { reason: "people", entries });
         T.tell(c.people, [p.userId], task.id, "You were added to a task", `${c.name}: ${task.title}`);
         const { data: fresh } = await db.from("task_participants").select("*").eq("task_id", task.id);
+        notifyTaskPeople(task, [p.userId], c);
         res.json({ success: true, participants: (fresh || []).map((x) => T.participantDto(x, task)) });
     } catch (e) { oops(res, e); }
 }
@@ -626,9 +631,9 @@ export async function markRead(req, res) {
     try {
         const c = req.tctx;
         if (!isUuid(req.params.id)) return fail(res, 404, "Task not found.");
-        const { data } = await db.from("task_participants").update({ last_read_at: new Date().toISOString() })
-            .eq("task_id", req.params.id).eq("user_id", c.actorId).select("task_id");
-        if (data?.length) { try { (await import("../services/realtimeBroadcast.js")).emitToUser(c.actorId, "tasks:changed", { taskId: req.params.id, reason: "read" }); } catch { /* best effort */ } }
+        const { data, error } = await db.rpc("mark_task_read", { p_task: req.params.id, p_user: c.actorId });
+        if (error) throw error;
+        if (data > 0) emitToUser(c.actorId, "tasks:changed", { taskId: req.params.id, reason: "read" });
         res.json({ success: true });
     } catch (e) { oops(res, e); }
 }

@@ -1,0 +1,89 @@
+// src/services/taskNotify.service.js: task WhatsApp messages and typing indicator
+import { supabaseAdmin as db } from "../config/supabase.js";
+import { sendWhatsAppText } from "./whatsapp.service.js";
+import { companyPeople } from "./tasks.service.js";
+import { APP_URL } from "./salesThreads.service.js";
+import { isUuid } from "./rfqValidation.js";
+
+const linkFor = (role, taskId) => `${APP_URL}${role === "salesperson" ? "/sales/tasks" : role === "admin" ? "/sales/monitor/tasks" : "/sell/dashboard/tasks"}/${taskId}`;
+const clean = (v) => String(v || "").replace(/[*\r\n]+/g, " ").trim();
+
+async function send(userId, companyId, taskId, kind, head, lines) {
+    const [{ data: p }, people] = await Promise.all([
+        db.from("profiles").select("name, phone").eq("id", userId).maybeSingle(),
+        companyPeople(companyId),
+    ]);
+    const role = people.find((x) => x.userId === String(userId))?.role;
+    if (!role || !p?.phone) return console.warn(`[task wa] skipped task=${taskId} user=${userId}: not in team or no mobile`);
+    const message = [`*${head}*`, "", `Hello ${clean(p.name).split(" ")[0] || "there"},`, "", ...lines.filter(Boolean), "", `Open task: ${linkFor(role, taskId)}`, "", "_BBM Marketplace_"].join("\n");
+    await sendWhatsAppText({ to: p.phone, message, kind });
+}
+
+// Instant message when a task is created for, assigned to, or shared with someone. Never blocks the request.
+export function notifyTaskPeople(task, userIds, c) {
+    for (const uid of new Set(userIds.map(String))) {
+        const self = uid === c.actorId;
+        send(uid, task.company_id, task.id, "task_added", self ? "NEW TASK FOR YOU" : "ADDED TO A TASK", [
+            self ? "You created a task for yourself." : `*${clean(c.name)}* added you to a task.`,
+            `*Task:* ${clean(task.title)}`,
+            `*Priority:* ${task.priority}`,
+            task.due_date && `*Due:* ${task.due_date.split("-").reverse().join("-")}`,
+        ]).catch((e) => console.error("[task wa] added failed:", e.message));
+    }
+}
+
+// Unread messages: the database decides who is due and claims them, so two servers never send twice.
+let running = false;
+async function tick() {
+    if (running) return;
+    running = true;
+    try {
+        const { data, error } = await db.rpc("claim_task_whatsapp");
+        if (error) throw error;
+        for (const r of data || []) {
+            const many = r.n_unread > 1;
+            send(r.n_user_id, r.n_company_id, r.n_task_id, `task_${r.n_kind}`, r.n_kind === "reminder" ? "UNREAD TASK MESSAGES" : "NEW TASK MESSAGE", [
+                `You have *${r.n_unread} unread message${many ? "s" : ""}* in *${clean(r.n_title)}*${r.n_mentions ? ", and you were tagged" : ""}.`,
+                `Latest from ${clean(r.n_from)}: "${clean(r.n_preview)}"`,
+            ]).catch((e) => console.error("[task wa] unread failed:", e.message));
+        }
+    } catch (e) { console.error("[task wa] scheduler:", e.message); }
+    finally { running = false; }
+}
+export const startTaskWhatsappScheduler = () => setInterval(tick, 15000);
+
+// Typing indicator
+const cache = new Map();
+async function writersOf(taskId) {
+    const hit = cache.get(taskId);
+    if (hit && hit.exp > Date.now()) return hit.map;
+    const [{ data: task }, { data: parts }] = await Promise.all([
+        db.from("tasks").select("company_id, state").eq("id", taskId).maybeSingle(),
+        db.from("task_participants").select("user_id, user_name, accepted_at").eq("task_id", taskId),
+    ]);
+    if (!task) return new Map();
+    const admins = (await companyPeople(task.company_id)).filter((p) => p.role === "admin");
+    // userId -> { name, canType }
+    const map = new Map(admins.map((p) => [p.userId, { name: p.name, canType: task.state !== "completed" }]));
+    (parts || []).forEach((p) => map.set(String(p.user_id), { name: p.user_name, canType: !!p.accepted_at && task.state !== "completed" }));
+    if (cache.size > 2000) cache.clear();
+    cache.set(taskId, { map, exp: Date.now() + 10_000 });
+    return map;
+}
+
+export function registerTaskSocket(io) {
+    io.on("connection", (socket) => {
+        const uid = socket.userId && String(socket.userId);
+        if (!uid) return;
+        socket.on("task:typing", async (p) => {
+            try {
+                if (!isUuid(p?.taskId)) return;
+                const people = await writersOf(p.taskId);
+                const me = people.get(uid);
+                if (!me?.canType) return;
+                const rooms = [...people.keys()].filter((id) => id !== uid).map((id) => `user:${id}`);
+                if (rooms.length) io.to(rooms).except(`user:${uid}`).emit("task:typing", { taskId: p.taskId, userId: uid, name: me.name.split(" ")[0], typing: p.typing !== false });
+            } catch { /* best effort */ }
+        });
+    });
+}
