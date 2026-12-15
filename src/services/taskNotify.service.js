@@ -60,8 +60,10 @@ async function tick() {
         const { data, error } = await db.rpc("claim_task_whatsapp");
         if (error) throw error;
         for (const r of data || []) {
+            // ONE WhatsApp per unread streak: the 1-hour "reminder" is never sent.
+            if (r.n_kind === "reminder") continue;
             const many = r.n_unread > 1;
-            send(r.n_user_id, r.n_company_id, r.n_task_id, `task_${r.n_kind}`, r.n_kind === "reminder" ? "UNREAD TASK MESSAGES" : "NEW TASK MESSAGE", [
+            send(r.n_user_id, r.n_company_id, r.n_task_id, `task_${r.n_kind}`, "NEW TASK MESSAGE", [
                 `You have *${r.n_unread} unread message${many ? "s" : ""}* in *${clean(r.n_title)}*${r.n_mentions ? ", and you were tagged" : ""}.`,
                 `Latest from ${clean(r.n_from)}: "${clean(r.n_preview)}"`,
             ]).catch((e) => console.error("[task wa] unread failed:", e.message));
