@@ -57,6 +57,7 @@ import adminImpersonationRoutes from "./routes/adminImpersonation.routes.js";
 import orderTransportRoutes from "./routes/orderTransport.routes.js";
 import adsRoutes from "./routes/ads.routes.js";
 import tasksRoutes from "./routes/tasks.routes.js";
+import productQaRoutes from "./routes/productQa.routes.js";
 
 
 export function createApp() {
@@ -181,6 +182,7 @@ export function createApp() {
   app.use("/api/sales-monitor", salesMonitorRoutes);
   app.use("/api/sales-chat", salesChatRoutes);
   app.use("/api/ads", adsRoutes);
+  app.use("/api/product-qa", productQaRoutes);
 
   app.use((err, req, res, next) => {
     console.error(err);

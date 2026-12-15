@@ -597,3 +597,25 @@ export async function sendSalesChatWhatsApp({ to, name, kind, customer, product,
     ]);
     return sendWhatsAppText({ to, message, kind: `sales_chat_${kind || "new"}` });
 }
+
+// Product Q&A: kind = "question" (to seller) | "followup" (buyer wrote again, to seller) | "answer" (to buyer)
+export async function sendProductQaWhatsApp({ to, name, kind, product, brand, from, preview, link }) {
+    const head = kind === "answer" ? "THE SELLER REPLIED"
+        : kind === "comment" ? "NEW COMMENT ON A QUESTION"
+            : kind === "followup" ? "NEW MESSAGE ON A QUESTION" : "NEW PRODUCT QUESTION";
+    const lead = kind === "answer"
+        ? `${bold(from || "The seller")} replied to your question about ${bold(product)}.`
+        : kind === "comment"
+            ? `${bold(from || "A buyer")} commented on a question about ${bold(product)} on your listing.`
+            : kind === "followup"
+                ? `${bold(from || "A buyer")} added a message to their question about ${bold(product)}.`
+                : `${bold(from || "A buyer")} asked a question about ${bold(product)} on your listing.`;
+    const quote = clean(preview) ? `"${clean(preview).slice(0, 200)}"` : null;
+    const message = join([
+        bold(head), "", `Hello ${clean(name) || "there"},`, "", lead,
+        field("Brand", brand), quote, "",
+        kind === "answer" ? "Read the full reply here:" : "Reply here:",
+        link ? clean(link) : null, "", sign(),
+    ]);
+    return sendWhatsAppText({ to, message, kind: `product_qa_${kind}` });
+}
