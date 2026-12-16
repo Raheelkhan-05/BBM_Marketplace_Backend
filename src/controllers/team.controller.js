@@ -10,6 +10,8 @@ import {
     inviteExpiry, inviteLink, deliverInvite, logActivity, releaseStubContact,
 } from "../services/team.service.js";
 import { getIO } from "../socket/io.js";
+import { isUuid } from "../services/rfqValidation.js";
+import { ownedEnquiryCount, salespersonCandidates, transferEnquiries } from "../services/salesHandover.service.js";
 import { unassignCustomersOf } from "../services/salesSync.service.js";
 
 const AUTH_JWT_SECRET = process.env.AUTH_JWT_SECRET;
@@ -33,6 +35,39 @@ async function requireAdmin(req, res) {
         return null;
     }
     return ctx;
+}
+
+// Makes sure the enquiries of `targetId` have a new owner BEFORE they lose access.
+// Returns { ok: true, moved, toId } or { ok: false } (the response was already sent).
+async function handOverEnquiries(req, res, ctx, targetId, { purge }) {
+    const { total, open } = await ownedEnquiryCount(ctx.companyId, targetId);
+    if (!total) return { ok: true, moved: 0, toId: null };
+
+    const candidates = await salespersonCandidates(ctx.teamId, targetId);
+    const toId = String(req.body?.transferTo || req.query?.transferTo || "").trim();
+
+    if (!toId) {
+        res.status(409).json({
+            success: false, code: "TRANSFER_REQUIRED", count: total, openCount: open, candidates,
+            message: candidates.length
+                ? `This person owns ${total} enquir${total === 1 ? "y" : "ies"}. Choose a salesperson to take ${total === 1 ? "it" : "them"} over.`
+                : `This person owns ${total} enquir${total === 1 ? "y" : "ies"}, but there is no other salesperson to take ${total === 1 ? "it" : "them"} over. Invite another salesperson first.`,
+        });
+        return { ok: false };
+    }
+    if (!isUuid(toId) || toId === String(targetId) || !candidates.some((c) => c.userId === toId)) {
+        res.status(400).json({ success: false, message: "Choose a salesperson of your team to take over these enquiries." });
+        return { ok: false };
+    }
+
+    const ids = await transferEnquiries({ companyId: ctx.companyId, fromId: targetId, toId, byId: actorIdOf(req), purge });
+    const to = candidates.find((c) => c.userId === toId);
+    await logActivity({
+        teamId: ctx.teamId, actorId: actorIdOf(req), actorRole: "admin", category: "sales", action: "sales.enquiries_transferred",
+        label: `Moved ${ids.length} enquir${ids.length === 1 ? "y" : "ies"} to ${to?.name || "a salesperson"}`,
+        entityType: "member", entityId: targetId, meta: { count: ids.length, from: targetId, to: toId }, ip: ipOf(req),
+    });
+    return { ok: true, moved: ids.length, toId };
 }
 
 const shapeInvite = (i) => ({
@@ -244,6 +279,9 @@ export async function removeMember(req, res) {
             return res.status(403).json({ success: false, message: "Only the company owner can remove an admin." });
         }
 
+        const handover = await handOverEnquiries(req, res, ctx, targetId, { purge: true });
+        if (!handover.ok) return;
+
         const { data: prof } = await supabaseAdmin.from("profiles").select("name, phone, email").eq("id", targetId).maybeSingle();
 
         const { error } = await supabaseAdmin.from("team_members").delete().eq("id", row.id);
@@ -264,6 +302,12 @@ export async function removeMember(req, res) {
             meta: { name: prof?.name || null, phone: prof?.phone || null, email: prof?.email || null }, ip: ipOf(req),
         });
         await unassignCustomersOf(targetId, ctx.companyId);
+
+        if (handover.toId) {
+            try {
+                await transferEnquiries({ companyId: ctx.companyId, fromId: targetId, toId: handover.toId, byId: actorIdOf(req), purge: true });
+            } catch (e) { console.error("[team] final enquiry sweep failed:", e?.message || e); }
+        }
 
         res.json({ success: true });
     } catch (e) { serverError(res, e, "removeMember"); }
@@ -290,6 +334,11 @@ export async function setMemberRole(req, res) {
             .eq("team_id", ctx.teamId).eq("user_id", targetId).maybeSingle();
         if (!row) return res.status(404).json({ success: false, message: "Member not found." });
         if (row.role === role) return res.json({ success: true, role });
+
+        if (row.role === "salesperson" && role !== "salesperson") {
+            const handover = await handOverEnquiries(req, res, ctx, targetId, { purge: false });
+            if (!handover.ok) return;
+        }
 
         const { error } = await supabaseAdmin.from("team_members").update({ role }).eq("id", row.id);
         if (error) throw error;
@@ -336,6 +385,19 @@ export async function getActivity(req, res) {
             })),
         });
     } catch (e) { serverError(res, e, "getActivity"); }
+}
+
+/* ------------------ GET /api/team/members/:userId/handover ------------------ */
+export async function getMemberHandover(req, res) {
+    try {
+        const ctx = await requireAdmin(req, res); if (!ctx) return;
+        const targetId = req.params.userId;
+        if (!ctx.teamId || !isUuid(targetId)) return res.status(404).json({ success: false, message: "Member not found." });
+        const [counts, candidates] = await Promise.all([
+            ownedEnquiryCount(ctx.companyId, targetId), salespersonCandidates(ctx.teamId, targetId),
+        ]);
+        res.json({ success: true, count: counts.total, openCount: counts.open, candidates });
+    } catch (e) { serverError(res, e, "getMemberHandover"); }
 }
 
 /* ===================== PUBLIC: joining through an invite link ===================== */
