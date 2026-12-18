@@ -13,6 +13,7 @@ import { startSettlementScheduler } from "./services/settlement.service.js";
 import { startPaymentScheduler } from "./services/paymentScheduler.service.js";
 import { startGroupBannerWatcher } from "./services/groupBanners.service.js";
 import { startAiBannerWorker } from "./services/aiBanners.service.js";
+import { startEmbeddingWorker } from "./services/search.service.js";
 import { shutdownAnalytics } from "./services/analytics.service.js";
 import { registerSalesChatSocket } from "./services/salesChat.service.js";
 import { registerTaskSocket, startTaskWhatsappScheduler } from "./services/taskNotify.service.js";
@@ -91,6 +92,8 @@ startTaskWhatsappScheduler();
 // Home page group banners: finds new product groups every 30 min and notifies admins.
 // Safe on several processes: new groups are claimed atomically before anyone is notified.
 startGroupBannerWatcher();
+
+// startEmbeddingWorker();
 
 startAiBannerWorker();
 start();

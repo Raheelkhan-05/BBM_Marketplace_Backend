@@ -20,6 +20,7 @@ import { listGenericProductSellers, getPublicListingDetail, listApprovedBrandsFo
 import { refreshHomeFeedCache } from "../services/homeFeedCache.service.js";
 import { supabase } from "../config/supabase.js";
 import { verifyCronSecret } from "../middleware/verifyCronSecret.js";
+import { searchSuggest } from "../controllers/searchSuggest.controller.js";
 
 
 // New, admin-approved-only search hierarchy. Fully additive — the
@@ -35,7 +36,10 @@ router.get("/sellers", optionalAuthListing, searchSellersForBrandItemV2);
 router.get("/hierarchy", searchHierarchyV2);
 router.get("/browse", optionalAuthListing, browseCatalog);
 router.get("/smart", smartSearchV2);
-router.get("/autocomplete", searchAutocompleteV2);
+
+// router.get("/autocomplete", searchAutocompleteV2);
+router.get("/autocomplete", searchSuggest);
+
 // optionalAuth + optionalSellerProfile (same pair /api/catalog uses): sets
 // req.sellerProfileId, which products-merged needs to tag each row with
 // has_own_listing exactly like catalog_browse_feed does.
