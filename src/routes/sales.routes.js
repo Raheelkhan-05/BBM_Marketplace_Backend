@@ -10,6 +10,7 @@ import {
 } from "../controllers/sales.controller.js";
 import { listSalesEnquiries, createSalesEnquiry, updateSalesEnquiry, closeSalesEnquiry } from "../controllers/salesEnquiries.controller.js";
 import { gstAddress } from "../controllers/orderBook.controller.js";
+import { salesNotes } from "../controllers/customerNotes.controller.js";
 import salesThreadRoutes from "./salesThreads.routes.js";
 import salesListRoutes from "./salesLists.routes.js";
 import orderBookSalesRoutes from "./orderBookSales.routes.js";
@@ -29,6 +30,13 @@ router.patch("/customers/:id/city", authWriteLimiter, setCustomerCity);
 router.post("/customers/:id/contacts", authWriteLimiter, addCustomerContact);
 router.patch("/customers/:id/contacts/:contactId", authWriteLimiter, updateCustomerContact);
 router.delete("/customers/:id/contacts/:contactId", authWriteLimiter, deleteCustomerContact);
+
+// Customer notes: a running thread (text, files, photos, voice notes) that stays with the customer
+// even when it is reassigned to another salesperson.
+router.get("/customers/:id/notes", salesNotes.list);
+router.post("/customers/:id/notes", authWriteLimiter, salesNotes.add);
+router.post("/customers/:id/notes/attachments/sign", authWriteLimiter, salesNotes.sign);
+router.delete("/customers/:id/notes/:noteId", authWriteLimiter, salesNotes.remove);
 
 // Full buyer address from a GST number (used by the Punch order sheet).
 router.post("/gst-address", authWriteLimiter, gstAddress);

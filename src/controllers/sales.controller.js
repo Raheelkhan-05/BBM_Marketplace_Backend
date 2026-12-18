@@ -18,7 +18,7 @@ import {
 const safeSearch = (q) => String(q || "").replace(/[%_,()\\*]/g, " ").trim().slice(0, 80);
 const NOT_READY = { success: true, sellerReady: false, items: [], total: 0, hasMore: false, counts: { all: 0, active: 0, invited: 0 } };
 
-const COLS = "id, customer_user_id, gstin, business_name, location, created_at, address, city, state, pincode, manual_city";
+const COLS = "id, customer_user_id, gstin, business_name, location, created_at, address, city, state, pincode, manual_city, notes_count, last_note_at";
 
 // Old single-contact fields (contactName / phone / email) = the PRIMARY contact, so older screens keep working.
 function toDto(r, stat, contacts = [], enquiriesCount = 0) {
@@ -36,6 +36,7 @@ function toDto(r, stat, contacts = [], enquiriesCount = 0) {
         contactName: p?.name || null, phone: p?.phone || null, email: p?.email || null,
         ordersCount: Number(stat?.orders_count || 0), lastOrderAt: stat?.last_order_at || null,
         enquiriesCount: Number(enquiriesCount) || 0,
+        notesCount: Number(r.notes_count) || 0, lastNoteAt: r.last_note_at || null,
     };
 }
 

@@ -157,6 +157,7 @@ function toDto(row, profile, stats, asg, extra = {}) {
         address: a.address || null, city: a.city || null, state: a.state || null, pincode: a.pincode || null,
         addressLine: addressText({ ...a, location: row.location }) || null,
         source: row.source,
+        notesCount: Number(a.notes_count) || 0, source: row.source,
         invitedAt: row.invited_at,
         addedAt: row.created_at,
         ordersCount: Number(stats?.orders_count || 0),
@@ -228,7 +229,7 @@ export async function listCustomers(req, res) {
             userIds.length ? supabase.from("profiles").select("id, name, phone, email").in("id", userIds) : Promise.resolve({ data: [] }),
             userIds.length ? supabase.rpc("seller_customer_stats", { p_seller_id: sellerId, p_buyer_ids: userIds }) : Promise.resolve({ data: [] }),
             assigneeIds.length ? supabaseAdmin.from("profiles").select("id, name, email, phone").in("id", assigneeIds) : Promise.resolve({ data: [] }),
-            ids.length ? supabase.from("seller_customers").select("id, gstin, address, city, state, pincode").in("id", ids) : Promise.resolve({ data: [] }),
+            ids.length ? supabase.from("seller_customers").select("id, gstin, address, city, state, pincode, notes_count, last_note_at").in("id", ids) : Promise.resolve({ data: [] }),
             isAdmin ? loadContacts(ids) : Promise.resolve(new Map()),
         ]);
         if (statRes.error) console.error("[customers] stats failed:", statRes.error.message);
