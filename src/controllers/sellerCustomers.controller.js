@@ -396,10 +396,29 @@ export async function markInvited(req, res) {
 export async function removeCustomer(req, res) {
     try {
         if (!isUuid(req.params.id)) return res.status(404).json({ success: false, message: "Customer not found." });
+
+        const { data: row, error: rErr } = await supabase.from("seller_customers_v")
+            .select("id, customer_user_id, credit_status")
+            .eq("id", req.params.id).eq("seller_id", req.sellerId).maybeSingle();
+        if (rErr) throw rErr;
+        if (!row) return res.status(404).json({ success: false, message: "Customer not found." });
+
+        // A customer who has joined BBM can only be removed when nothing else depends on them.
+        if (row.customer_user_id) {
+            if (["approved", "pending"].includes(row.credit_status)) {
+                return res.status(409).json({ success: false, message: "This customer has credit with you. Turn credit off or decline the request first, then remove them." });
+            }
+            const { data: st, error: sErr } = await supabase.rpc("seller_customer_stats", { p_seller_id: req.sellerId, p_buyer_ids: [row.customer_user_id] });
+            if (sErr) throw sErr;
+            if (Number(st?.[0]?.orders_count || 0) > 0) {
+                return res.status(409).json({ success: false, message: "This customer has ordered from you, so they can't be removed. Customers with orders are added back automatically." });
+            }
+        }
+
         const { data, error } = await supabase.from("seller_customers").delete()
-            .eq("id", req.params.id).eq("seller_id", req.sellerId).is("customer_user_id", null).select("id, assigned_to").maybeSingle();
+            .eq("id", row.id).eq("seller_id", req.sellerId).select("id, assigned_to").maybeSingle();
         if (error) throw error;
-        if (!data) return res.status(409).json({ success: false, message: "Only customers who haven't joined yet can be removed." });
+        if (!data) return res.status(404).json({ success: false, message: "Customer not found." });
         if (data.assigned_to) pingCustomersChanged(req.user.id, [data.assigned_to]).catch(() => { });
         res.json({ success: true });
     } catch (error) {
