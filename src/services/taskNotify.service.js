@@ -1,6 +1,7 @@
 // src/services/taskNotify.service.js: task WhatsApp messages and typing indicator
 import { supabaseAdmin as db } from "../config/supabase.js";
 import { sendWhatsAppText } from "./whatsapp.service.js";
+import { insertLog } from "./whatsappLog.service.js";
 import { companyPeople } from "./tasks.service.js";
 import { APP_URL } from "./salesThreads.service.js";
 import { isUuid } from "./rfqValidation.js";
@@ -8,16 +9,39 @@ import { isUuid } from "./rfqValidation.js";
 const linkFor = (role, taskId) => `${APP_URL}${role === "salesperson" ? "/sales/tasks" : role === "admin" ? "/sales/monitor/tasks" : "/sell/dashboard/tasks"}/${taskId}`;
 const clean = (v) => String(v || "").replace(/[*\r\n]+/g, " ").trim();
 
-async function send(userId, companyId, taskId, kind, head, lines) {
+// Task alerts that are NOT "unread messages" (new task, status change) cover no unread messages,
+// so they must not be grouped or skipped by the read-before-send check. They are still logged for the admin page.
+const NO_GROUP = { items: [], count: 0 };
+
+/**
+ * `grouped: true` is for the unread-messages alert only: the delivery log then records which unread
+ * messages were combined, and the alert is skipped if the person opens the task while it waits in the queue.
+ */
+async function send(userId, companyId, taskId, kind, head, lines, { taskTitle = null, grouped = false } = {}) {
     const [{ data: p }, people] = await Promise.all([
         db.from("profiles").select("name, phone").eq("id", userId).maybeSingle(),
         companyPeople(companyId),
     ]);
     const role = people.find((x) => x.userId === String(userId))?.role;
-    if (!role || !p?.phone) return console.warn(`[task wa] skipped task=${taskId} user=${userId}: not in team or no mobile`);
-    const message = [`*${head}*`, "", `Hello ${clean(p.name).split(" ")[0] || "there"},`, "", ...lines.filter(Boolean), "", `Open task: ${linkFor(role, taskId)}`, "", "_BBM Marketplace_"].join("\n");
-    await sendWhatsAppText({ to: p.phone, message, kind });
+    const meta = { taskId, userId, userName: p?.name || null, taskTitle, ...(grouped ? {} : { group: NO_GROUP }) };
+
+    if (!role || !p?.phone) {
+        const reason = !role ? "Not a member of this company's team" : "No mobile number on file";
+        console.warn(`[task wa] skipped task=${taskId} user=${userId}: ${reason}`);
+        // Record it so the admin WhatsApp Delivery page shows it (a person without a number is otherwise invisible).
+        await insertLog({
+            kind, status: "skipped", skip_reason: reason, error: reason.toLowerCase(),
+            recipient_user_id: userId, recipient_name: p?.name || null, task_id: taskId, task_title: taskTitle,
+            message: role ? buildMessage(p, head, lines, role, taskId) : "",
+            finished_at: new Date().toISOString(),
+        });
+        return;
+    }
+    await sendWhatsAppText({ to: p.phone, message: buildMessage(p, head, lines, role, taskId), kind, meta });
 }
+
+const buildMessage = (p, head, lines, role, taskId) =>
+    [`*${head}*`, "", `Hello ${clean(p?.name).split(" ")[0] || "there"},`, "", ...lines.filter(Boolean), "", `Open task: ${linkFor(role, taskId)}`, "", "_BBM Marketplace_"].join("\n");
 
 // Instant message when a task is created for, assigned to, or shared with someone. Never blocks the request.
 export function notifyTaskPeople(task, userIds, c) {
@@ -35,7 +59,7 @@ export function notifyTaskPeople(task, userIds, c) {
             `*Task:* ${clean(task.title)}`,
             `*Priority:* ${task.priority}`,
             task.due_date && `*Due:* ${task.due_date.split("-").reverse().join("-")}`,
-        ]).catch((e) => console.error("[task wa] added failed:", e.message));
+        ], { taskTitle: task.title }).catch((e) => console.error("[task wa] added failed:", e.message));
     }
 }
 
@@ -47,7 +71,7 @@ export function notifyTaskEvent(task, userIds, c, { head, line, kind = "task_eve
         send(uid, task.company_id, task.id, kind, head, [
             line,
             `*Task:* ${clean(task.title)}`,
-        ]).catch((e) => console.error("[task wa] event failed:", e.message));
+        ], { taskTitle: task.title }).catch((e) => console.error("[task wa] event failed:", e.message));
     }
 }
 
@@ -66,7 +90,7 @@ async function tick() {
             send(r.n_user_id, r.n_company_id, r.n_task_id, `task_${r.n_kind}`, "NEW TASK MESSAGE", [
                 `You have *${r.n_unread} unread message${many ? "s" : ""}* in *${clean(r.n_title)}*${r.n_mentions ? ", and you were tagged" : ""}.`,
                 `Latest from ${clean(r.n_from)}: "${clean(r.n_preview)}"`,
-            ]).catch((e) => console.error("[task wa] unread failed:", e.message));
+            ], { taskTitle: r.n_title, grouped: true }).catch((e) => console.error("[task wa] unread failed:", e.message));
         }
     } catch (e) { console.error("[task wa] scheduler:", e.message); }
     finally { running = false; }
@@ -103,7 +127,7 @@ export function registerTaskSocket(io) {
                 const me = people.get(uid);
                 if (!me?.canType) return;
                 const rooms = [...people.keys()].filter((id) => id !== uid).map((id) => `user:${id}`);
-                if (rooms.length) io.to(rooms).except(`user:${uid}`).emit("task:typing", { taskId: p.taskId, userId: uid, name: me.name.split(" ")[0], typing: p.typing !== false });
+                if (rooms.length) io.to(rooms).except(`user:${uid}`).emit("task:typing", { taskId: p.taskId, userId: uid, name: String(me.name || "").split(" ")[0], typing: p.typing !== false });
             } catch { /* best effort */ }
         });
     });
