@@ -11,8 +11,12 @@
 // Contacts typed here are saved on the customer too.
 // The buyer address is filled from the GST number (editable) and is also saved on the customer when it has none.
 // An optional Purchase Order (PO) number can be added to an order; it is searchable in the Order Book.
-// LIST FILTERS: besides search + status, the list accepts  from / to (YYYY-MM-DD, India time, on the placed date)  and, on the
-// team side only,  salesperson (user id). The status counts follow the date + salesperson filters.
+// LIST FILTERS: search, status (placed / processed / shipped / completed / cancelled, or "pending" = the first three),
+// from / to (YYYY-MM-DD, India time) and, on the team side only, salesperson (user id).
+// DATES MEAN "WHAT HAPPENED IN THE PERIOD", and every order is counted once, at its LATEST stage:
+//   completed / cancelled -> inside the range by their completed / cancelled date
+//   placed / processed / shipped -> any order that reached that stage before the end of the range (it keeps rolling forward until completed)
+// This is done by two columns the database keeps itself: stage_at and stage_from (see the migration).
 import multer from "multer";
 import { supabase, supabaseAdmin } from "../config/supabase.js";
 import { isUuid, RFQ_UNITS } from "../services/rfqValidation.js";
@@ -40,6 +44,7 @@ const ALLOWED_EXT = new Set(["jpg", "jpeg", "png", "webp", "gif", "heic", "pdf",
 const PINCODE_RE = /^\d{6}$/;
 const round4 = (x) => Math.round(x * 1e4) / 1e4;
 const NO_PRICING = { status: "none", buyerName: null, applied: [], removed: [], unchanged: [], skipped: [] };
+const OPEN = ["placed", "processed", "shipped"];
 
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
 const oops = (res, e) => { console.error("[order book]", e?.message || e); return fail(res, 500, "Something went wrong. Please try again."); };
@@ -252,29 +257,14 @@ function parseListFilters(query, scope) {
 }
 
 // company + salesperson + date window. Status and search are added by the caller.
+// Finished orders: stage_from = stage_at = their completed / cancelled date, so both bounds apply.
+// Open orders: stage_from is "infinity" (never cut off by the start), stage_at = date of their latest stage (must be before the end).
 function applyListFilters(query, scope, f) {
     if (scope.salespersonId) query = query.eq("salesperson_id", scope.salespersonId);
     else if (f.salesperson) query = query.eq("salesperson_id", f.salesperson);
-    if (f.fromIso) query = query.gte("created_at", f.fromIso);
-    if (f.toIso) query = query.lt("created_at", f.toIso);
+    if (f.fromIso) query = query.gte("stage_from", f.fromIso);
+    if (f.toIso) query = query.lt("stage_at", f.toIso);
     return query;
-}
-
-// Status counts. Without a date / salesperson filter the existing SQL function is used (fast, as before).
-// With one, each status is counted on its own so the tab numbers always match what the list shows.
-async function listCounts(scope, f) {
-    if (!(f.fromIso || f.toIso || f.salesperson)) {
-        const { data, error } = await supabase.rpc("order_book_counts", { p_company: scope.companyId, p_salesperson: scope.salespersonId || null });
-        if (error) throw error;
-        return data;
-    }
-    return Promise.all(STATUSES.map(async (status) => {
-        const base = supabase.from("order_book_orders").select("id", { count: "exact", head: true })
-            .eq("company_id", scope.companyId).eq("status", status);
-        const { count, error } = await applyListFilters(base, scope, f);
-        if (error) throw error;
-        return { status, n: count || 0 };
-    }));
 }
 
 /* ------------------------------ money in the list ------------------------------ */
@@ -282,11 +272,25 @@ async function listCounts(scope, f) {
 const applySearch = (query, q) =>
     q ? query.or(`customer_name.ilike.%${q}%,order_no.ilike.%${q}%,customer_gstin.ilike.%${q}%,po_number.ilike.%${q}%`) : query;
 
-// Total value behind the current filters (date + salesperson + search), split by status.
-// The database adds it up over ALL matching orders, so it never depends on how many rows the page has loaded.
-// `amount` is the total for the status tab that is open (all statuses when none).
-async function listAmounts(scope, f, q, status) {
-    const { data, error } = await supabase.rpc("order_book_totals", {
+// Counts AND money per status for the current filters, from one SQL function with the same rules as the list.
+// Also gives "pending" (placed + processed + shipped) and "all". Money is added in whole paise (no rounding drift).
+function summaryOf(rows) {
+    const cents = {}, n = {};
+    for (const r of rows || []) { cents[r.st] = Math.round((Number(r.amt) || 0) * 100); n[r.st] = Number(r.n) || 0; }
+    const money = (c) => Number((c / 100).toFixed(2));
+    const counts = {}, amounts = {};
+    const put = (key, list) => {
+        counts[key] = list.reduce((a, s) => a + (n[s] || 0), 0);
+        amounts[key] = money(list.reduce((a, s) => a + (cents[s] || 0), 0));
+    };
+    STATUSES.forEach((s) => put(s, [s]));
+    put("pending", OPEN);
+    put("all", [...new Set([...STATUSES, ...Object.keys(n)])]);
+    return { counts, amounts };
+}
+
+async function listSummary(scope, f, q) {
+    const { data, error } = await supabase.rpc("order_book_summary", {
         p_company: scope.companyId,
         p_salesperson: scope.salespersonId || f.salesperson || null,
         p_from: f.fromIso || null,
@@ -294,14 +298,7 @@ async function listAmounts(scope, f, q, status) {
         p_q: q || null,
     });
     if (error) throw error;
-
-    const cents = {};
-    for (const r of data || []) cents[r.st] = Math.round((Number(r.amt) || 0) * 100);   // whole paise: no rounding drift
-    const money = (c) => Number(((c || 0) / 100).toFixed(2));
-    const amounts = {};
-    for (const s of STATUSES) amounts[s] = money(cents[s]);
-    const all = Object.values(cents).reduce((a, c) => a + c, 0);
-    return { amount: status ? amounts[status] ?? 0 : money(all), amounts };
+    return summaryOf(data);
 }
 
 // Real names of the salespeople, read from their profiles (fixes the generic "Salesperson" label, old orders too).
@@ -340,21 +337,22 @@ async function listFor(req, res, scope) {
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 100);
         const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
         const q = safeSearch(req.query.q);
-        const status = STATUSES.includes(req.query.status) ? req.query.status : "";
+        const status = STATUSES.includes(req.query.status) || req.query.status === "pending" ? req.query.status : "";
         const f = parseListFilters(req.query, scope);
 
         // po_number is added on top of the shared column list so the PO shows in the list and can be searched.
         let query = supabase.from("order_book_orders").select(`${LIST_COLS}, po_number`, { count: "exact" }).eq("company_id", scope.companyId);
         query = applyListFilters(query, scope, f);
-        if (status) query = query.eq("status", status);
+        if (status === "pending") query = query.in("status", OPEN);
+        else if (status) query = query.eq("status", status);
         query = applySearch(query, q);
         query = query.order("last_activity_at", { ascending: false }).order("id", { ascending: true }).range(offset, offset + limit - 1);
 
         const first = offset === 0;
-        const [list, countRows, money] = await Promise.all([
+        const [list, base, searched] = await Promise.all([
             query,
-            first ? listCounts(scope, f) : null,
-            first ? listAmounts(scope, f, q, status).catch((e) => { console.error("[order book] amount failed:", e?.message || e); return null; }) : null,
+            first ? listSummary(scope, f, "") : null,           // tab numbers + cards ignore the search box (as before)
+            first && q ? listSummary(scope, f, q) : null,       // the "Total value" line follows the search too
         ]);
         if (list.error) throw list.error;
 
@@ -366,8 +364,9 @@ async function listFor(req, res, scope) {
         });
         const body = { success: true, items, total: list.count ?? items.length, hasMore: offset + items.length < (list.count ?? 0) };
         if (first) {
-            body.counts = countsOf(countRows);
-            if (money) { body.amount = money.amount; body.amounts = money.amounts; }
+            body.counts = base.counts;
+            body.amounts = base.amounts;
+            body.amount = (searched || base).amounts[status || "all"];
         }
         res.json(body);
     } catch (e) { oops(res, e); }
