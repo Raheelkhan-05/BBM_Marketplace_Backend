@@ -7,7 +7,7 @@ import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireApprovedSeller } from "../middleware/requireApprovedSeller.js";
 import { authWriteLimiter } from "../middleware/rateLimiter.js";
 import {
-    requireOrderBookTeam, listTeam, getTeam, countsTeam, processOrder, shipUpload, shipOrder, completeOrder, cancelOrder,
+    requireOrderBookTeam, listTeam, getTeam, countsTeam, listSalespeople, processOrder, shipUpload, shipOrder, completeOrder, cancelOrder,
 } from "../controllers/orderBook.controller.js";
 import { listDispatchers, addDispatcher, updateDispatcher, removeDispatcher } from "../controllers/orderBookDispatchers.controller.js";
 
@@ -16,6 +16,9 @@ router.use(requireAuth, requireApprovedSeller, requireOrderBookTeam);
 
 router.get("/", listTeam);
 router.get("/counts", countsTeam);
+
+// The people in the Salesperson filter. Must stay above "/:id" so "salespeople" is never read as an order id.
+router.get("/salespeople", listSalespeople);
 
 // Must stay above "/:id" so "dispatchers" is never read as an order id.
 router.get("/dispatchers", listDispatchers);

@@ -11,6 +11,8 @@
 // Contacts typed here are saved on the customer too.
 // The buyer address is filled from the GST number (editable) and is also saved on the customer when it has none.
 // An optional Purchase Order (PO) number can be added to an order; it is searchable in the Order Book.
+// LIST FILTERS: besides search + status, the list accepts  from / to (YYYY-MM-DD, India time, on the placed date)  and, on the
+// team side only,  salesperson (user id). The status counts follow the date + salesperson filters.
 import multer from "multer";
 import { supabase, supabaseAdmin } from "../config/supabase.js";
 import { isUuid, RFQ_UNITS } from "../services/rfqValidation.js";
@@ -226,6 +228,55 @@ function countsOf(rows) {
     return c;
 }
 
+/* ------------------------------ list filters (date + salesperson) ------------------------------ */
+// from / to arrive as plain days (YYYY-MM-DD) and are read as INDIA days (IST), because that is how the team sees dates.
+// A single date is sent as from = to. Only one of them is also fine (on/after, or up to and including).
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MS = 86400000;
+function dayStart(s) {
+    if (!DAY_RE.test(String(s || ""))) return null;
+    const t = Date.parse(`${s}T00:00:00+05:30`);
+    return Number.isNaN(t) ? null : t;
+}
+
+function parseListFilters(query, scope) {
+    let a = dayStart(query.from), b = dayStart(query.to);
+    if (a != null && b != null && a > b) [a, b] = [b, a];
+    // The salesperson filter only exists on the team side. A salesperson is always limited to their own orders.
+    const salesperson = !scope.salespersonId && isUuid(query.salesperson) ? String(query.salesperson) : "";
+    return {
+        fromIso: a != null ? new Date(a).toISOString() : "",
+        toIso: b != null ? new Date(b + DAY_MS).toISOString() : "",   // exclusive: the start of the day after "to"
+        salesperson,
+    };
+}
+
+// company + salesperson + date window. Status and search are added by the caller.
+function applyListFilters(query, scope, f) {
+    if (scope.salespersonId) query = query.eq("salesperson_id", scope.salespersonId);
+    else if (f.salesperson) query = query.eq("salesperson_id", f.salesperson);
+    if (f.fromIso) query = query.gte("created_at", f.fromIso);
+    if (f.toIso) query = query.lt("created_at", f.toIso);
+    return query;
+}
+
+// Status counts. Without a date / salesperson filter the existing SQL function is used (fast, as before).
+// With one, each status is counted on its own so the tab numbers always match what the list shows.
+async function listCounts(scope, f) {
+    if (!(f.fromIso || f.toIso || f.salesperson)) {
+        const { data, error } = await supabase.rpc("order_book_counts", { p_company: scope.companyId, p_salesperson: scope.salespersonId || null });
+        if (error) throw error;
+        return data;
+    }
+    return Promise.all(STATUSES.map(async (status) => {
+        const base = supabase.from("order_book_orders").select("id", { count: "exact", head: true })
+            .eq("company_id", scope.companyId).eq("status", status);
+        const { count, error } = await applyListFilters(base, scope, f);
+        if (error) throw error;
+        return { status, n: count || 0 };
+    }));
+}
+
 // Real names of the salespeople, read from their profiles (fixes the generic "Salesperson" label, old orders too).
 async function nameMap(rows) {
     const ids = [...new Set((rows || []).map((r) => r.salesperson_id).filter(Boolean))];
@@ -263,21 +314,21 @@ async function listFor(req, res, scope) {
         const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
         const q = safeSearch(req.query.q);
         const status = STATUSES.includes(req.query.status) ? req.query.status : "";
+        const f = parseListFilters(req.query, scope);
 
         // po_number is added on top of the shared column list so the PO shows in the list and can be searched.
         let query = supabase.from("order_book_orders").select(`${LIST_COLS}, po_number`, { count: "exact" }).eq("company_id", scope.companyId);
-        if (scope.salespersonId) query = query.eq("salesperson_id", scope.salespersonId);
+        query = applyListFilters(query, scope, f);
         if (status) query = query.eq("status", status);
         if (q) query = query.or(`customer_name.ilike.%${q}%,order_no.ilike.%${q}%,customer_gstin.ilike.%${q}%,po_number.ilike.%${q}%`);
         query = query.order("last_activity_at", { ascending: false }).order("id", { ascending: true }).range(offset, offset + limit - 1);
 
         const first = offset === 0;
-        const [list, cnt] = await Promise.all([
+        const [list, countRows] = await Promise.all([
             query,
-            first ? supabase.rpc("order_book_counts", { p_company: scope.companyId, p_salesperson: scope.salespersonId || null }) : null,
+            first ? listCounts(scope, f) : null,
         ]);
         if (list.error) throw list.error;
-        if (cnt?.error) throw cnt.error;
 
         const rows = list.data || [];
         const names = await nameMap(rows);
@@ -286,7 +337,7 @@ async function listFor(req, res, scope) {
             return { ...d, salespersonName: names.get(r.salesperson_id) || d.salespersonName };
         });
         const body = { success: true, items, total: list.count ?? items.length, hasMore: offset + items.length < (list.count ?? 0) };
-        if (first) body.counts = countsOf(cnt.data);
+        if (first) body.counts = countsOf(countRows);
         res.json(body);
     } catch (e) { oops(res, e); }
 }
@@ -460,6 +511,48 @@ export async function countsTeam(req, res) {
         const { data, error } = await supabase.rpc("order_book_counts", { p_company: req.user.id, p_salesperson: null });
         if (error) throw error;
         res.json({ success: true, counts: countsOf(data) });
+    } catch (e) { oops(res, e); }
+}
+
+// GET /api/seller/order-book/salespeople -> { salespeople: [{ id, name }] }   (feeds the Salesperson filter)
+// The company's current salespeople, plus anyone who has punched an order before (even if they were removed since),
+// so old orders can still be filtered by who punched them.
+export async function listSalespeople(req, res) {
+    try {
+        res.set("Cache-Control", "no-store");
+        const companyId = req.user.id;
+        const ids = new Set();
+        const typed = new Map();   // the name stored on the order, used only when the profile has no real name
+
+        const teamId = req.obTeam?.teamId;
+        if (teamId) {
+            const { data, error } = await supabaseAdmin.from("team_members").select("user_id").eq("team_id", teamId).eq("role", "salesperson");
+            if (error) throw error;
+            (data || []).forEach((m) => ids.add(String(m.user_id)));
+        }
+
+        const { data: past, error: pastErr } = await supabase.from("order_book_orders").select("salesperson_id, salesperson_name")
+            .eq("company_id", companyId).order("created_at", { ascending: false }).limit(1000);
+        if (pastErr) throw pastErr;
+        for (const r of past || []) {
+            if (!r.salesperson_id) continue;
+            const id = String(r.salesperson_id);
+            ids.add(id);
+            if (!typed.has(id) && isReal(r.salesperson_name)) typed.set(id, String(r.salesperson_name).trim());
+        }
+
+        const list = [...ids];
+        const byId = new Map();
+        if (list.length) {
+            const { data: profs, error } = await supabase.from("profiles").select("id, name").in("id", list);
+            if (error) throw error;
+            (profs || []).forEach((p) => { if (isReal(p.name)) byId.set(String(p.id), String(p.name).trim()); });
+        }
+
+        const salespeople = list
+            .map((id) => ({ id, name: byId.get(id) || typed.get(id) || "Salesperson" }))
+            .sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" }));
+        res.json({ success: true, salespeople });
     } catch (e) { oops(res, e); }
 }
 
