@@ -4,7 +4,8 @@ import { supabase, supabaseAdmin } from "../config/supabase.js";
 import { validateGSTIN, fetchGstinDetails } from "../services/gst.service.js";
 import { getTeamContext, logActivity } from "../services/team.service.js";
 import { pingCustomersChanged } from "../services/salesSync.service.js";
-import { loadContacts, contactDto, saveContacts, cleanAddress, addressText } from "../services/customerContacts.service.js";
+import { loadContacts, contactDto, saveContacts, cleanAddress, addressText, parseContactList } from "../services/customerContacts.service.js";
+import { cleanCity } from "../services/cityName.js";
 
 const MAX_BULK = 100;
 const isUuid = (v) => typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
@@ -120,6 +121,79 @@ export async function addOne(sellerId, sellerUserId, rawGstin, source, extra = {
     };
 }
 
+const cleanName = (v) => String(v || "").replace(/\s+/g, " ").trim().slice(0, 160);
+const exactLike = (s) => String(s || "").replace(/[\\%_]/g, (m) => `\\${m}`).replace(/\*/g, "").trim();
+const hasText = (c) => ["name", "phone", "email"].some((k) => String(c?.[k] || "").trim());
+
+// A customer WITHOUT a GST number, identified by its exact company name.
+// extra = assignment columns + { contacts, manual_city }
+export async function addManualOne(sellerId, rawName, extra = {}) {
+    const { contacts, ...rest } = extra;
+    const name = cleanName(rawName);
+    if (name.length < 2) return { gstin: null, result: "invalid", message: "Enter the company name, or a GST number." };
+
+    const { data: dup, error: dErr } = await supabase.from("seller_customers").select("id, assigned_to")
+        .eq("seller_id", sellerId).ilike("business_name", exactLike(name)).limit(1).maybeSingle();
+    if (dErr) { console.error("[customers] manual dup check failed:", dErr.message); return { gstin: null, name, result: "error", message: "Couldn't save this customer." }; }
+    if (dup) return { gstin: null, name, result: "exists", assignedTo: dup.assigned_to || null, customer: { id: dup.id }, message: "A customer with this name is already in your list." };
+
+    const { data, error } = await supabase.from("seller_customers").insert({
+        seller_id: sellerId, customer_user_id: null, gstin: null, business_name: name, location: null, source: "manual", ...rest,
+    }).select("id, business_name, gstin, customer_user_id").single();
+    if (error) {
+        if (error.code === "23505") return { gstin: null, name, result: "exists", message: "A customer with this name is already in your list." };
+        console.error("[customers] manual insert failed:", error.message);
+        return { gstin: null, name, result: "error", message: "Couldn't save this customer." };
+    }
+    if (Array.isArray(contacts) && contacts.length) {
+        try { await saveContacts(sellerId, data.id, rest.assigned_by || rest.assigned_to || null, contacts); }
+        catch (e) { console.error("[customers] contacts save failed:", e?.message || e); }
+    }
+    return { gstin: null, name, result: "saved", userId: null, customer: { id: data.id, name: data.business_name, gstin: null } };
+}
+
+// Adds a GST number to a customer that has none. The GST records override name / address / city.
+// row = { id, gstin, business_name, customer_user_id, assigned_to }
+export async function attachGst({ sellerId, companyId, row, rawGstin }) {
+    if (!String(rawGstin || "").trim()) return { status: 400, error: "Enter the GST number." };
+    if (row.gstin) return { status: 409, error: "This customer already has a GST number." };
+
+    const r = await resolveGstin(rawGstin, companyId);
+    if (r.state === "invalid" || r.state === "self") return { status: 400, error: r.message };
+    // a customer already linked to a BBM account keeps that account: only its own GST number is acceptable
+    if (row.customer_user_id && !(r.state === "registered" && r.userId === row.customer_user_id)) {
+        return { status: 409, error: "This customer is already on BBM, so their GST number comes from their BBM profile." };
+    }
+    const dup = await findExisting(sellerId, { gstin: r.gstin, userId: r.userId });
+    if (dup && dup.id !== row.id) return { status: 409, error: "This GST number already belongs to another customer in your company's list." };
+
+    const a = r.addr || {};
+    const { data, error } = await supabase.from("seller_customers").update({
+        gstin: r.gstin, business_name: r.name, location: r.location,
+        customer_user_id: r.state === "registered" ? r.userId : row.customer_user_id || null,
+        address: a.address || null, city: a.city || null, state: a.state || null, pincode: a.pincode || null,
+    }).eq("id", row.id).eq("seller_id", sellerId).is("gstin", null)
+        .select("id, business_name, gstin, customer_user_id").maybeSingle();
+    if (error) {
+        if (error.code === "23505") return { status: 409, error: "This GST number already belongs to another customer in your company's list." };
+        console.error("[customers] attach gst failed:", error.message);
+        return { status: 500, error: "Couldn't add the GST number. Try again." };
+    }
+    if (!data) return { status: 409, error: "This customer already has a GST number." };
+
+    // keep the enquiry history attached: old enquiries were saved under the typed name without a GST number
+    try {
+        const { error: hErr } = await supabase.from("rfq_enquiries")
+            .update({ customer_gstin: r.gstin, customer_name: r.name, ...(a.city ? { customer_city: a.city } : {}) })
+            .eq("source", "sales").eq("buyer_id", companyId).is("customer_gstin", null)
+            .ilike("customer_name", exactLike(row.business_name));
+        if (hErr) throw hErr;
+    } catch (e) { console.error("[customers] enquiry relink failed:", e?.message || e); }
+
+    await pingCustomersChanged(companyId, [row.assigned_to]);
+    return { ok: true, name: r.name, state: r.state };
+}
+
 // Customers saved before addresses existed: fetch the address in the background (a few per request, each tried once
 // per server run), save it, and tell the open pages to refresh. Never blocks or fails the response.
 const triedAddr = new Set();
@@ -229,13 +303,13 @@ export async function listCustomers(req, res) {
             userIds.length ? supabase.from("profiles").select("id, name, phone, email").in("id", userIds) : Promise.resolve({ data: [] }),
             userIds.length ? supabase.rpc("seller_customer_stats", { p_seller_id: sellerId, p_buyer_ids: userIds }) : Promise.resolve({ data: [] }),
             assigneeIds.length ? supabaseAdmin.from("profiles").select("id, name, email, phone").in("id", assigneeIds) : Promise.resolve({ data: [] }),
-            ids.length ? supabase.from("seller_customers").select("id, gstin, address, city, state, pincode, notes_count, last_note_at").in("id", ids) : Promise.resolve({ data: [] }),
+            ids.length ? supabase.from("seller_customers").select("id, gstin, address, city, state, pincode, manual_city, notes_count, last_note_at").in("id", ids) : Promise.resolve({ data: [] }),
             isAdmin ? loadContacts(ids) : Promise.resolve(new Map()),
         ]);
         if (statRes.error) console.error("[customers] stats failed:", statRes.error.message);
         const profById = new Map((profRes.data || []).map((p) => [p.id, p]));
         const statById = new Map((statRes.data || []).map((s) => [s.buyer_id, s]));
-        const addrById = new Map((addrRes.data || []).map((a) => [a.id, a]));
+        const addrById = new Map((addrRes.data || []).map((a) => [a.id, { ...a, city: a.city || a.manual_city || null }]));
         const asg = isAdmin ? { names: new Map((asgRes.data || []).map((p) => [p.id, p.name || p.email || p.phone])) } : null;
 
         backfillAddresses({ sellerId, companyId: req.user.id, rows: addrRes.data || [], pingIds: [] });
@@ -346,16 +420,55 @@ export async function lookupCustomer(req, res) {
 export async function addCustomer(req, res) {
     try {
         const sellerUserId = await sellerUserIdOf(req.sellerId);
-        const out = await addOne(req.sellerId, sellerUserId, req.body?.gstin, "gst");
+        const gstinRaw = String(req.body?.gstin || "").trim();
+
+        const parsed = parseContactList((Array.isArray(req.body?.contacts) ? req.body.contacts : []).filter(hasText));
+        if (parsed.error) return res.status(400).json({ success: false, message: parsed.error });
+
+        const rawCity = String(req.body?.city || "").trim();
+        const manualCity = cleanCity(rawCity);
+        if (rawCity && manualCity.length < 2) return res.status(400).json({ success: false, message: "Enter a valid city name." });
+
+        const extra = parsed.list.length ? { contacts: parsed.list } : {};
+        const out = gstinRaw
+            ? await addOne(req.sellerId, sellerUserId, gstinRaw, "gst", extra)
+            : await addManualOne(req.sellerId, req.body?.name, { ...extra, manual_city: manualCity || null });
+
         if (["invalid", "self"].includes(out.result)) return res.status(400).json({ success: false, ...out });
         if (out.result === "error") return res.status(500).json({ success: false, ...out });
         if (out.result === "exists") return res.status(409).json({ success: false, ...out });
+
+        if (gstinRaw && manualCity && out.gstin) {   // the GST city always wins; this is only a fallback
+            const { error: cErr } = await supabase.from("seller_customers").update({ manual_city: manualCity })
+                .eq("seller_id", req.sellerId).eq("gstin", out.gstin);
+            if (cErr) console.error("[customers] manual city save failed:", cErr.message);
+        }
         res.json({
             success: true, ...out,
-            message: out.result === "added" ? `${out.name} added to your customers.` : `${out.name} saved. Send them an invite to join BBM.`,
+            message: out.result === "added" ? `${out.name} added to your customers.`
+                : out.result === "saved" ? `${out.name} saved. Add their GST number any time to verify the details.`
+                    : `${out.name} saved. Send them an invite to join BBM.`,
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
+    }
+}
+
+// PATCH /api/seller/customers/:id/gst { gstin }
+export async function attachCustomerGst(req, res) {
+    try {
+        if (!isUuid(req.params.id)) return res.status(404).json({ success: false, message: "Customer not found." });
+        const { data: row, error } = await supabase.from("seller_customers")
+            .select("id, gstin, business_name, customer_user_id, assigned_to")
+            .eq("id", req.params.id).eq("seller_id", req.sellerId).maybeSingle();
+        if (error) throw error;
+        if (!row) return res.status(404).json({ success: false, message: "Customer not found." });
+
+        const out = await attachGst({ sellerId: req.sellerId, companyId: req.user.id, row, rawGstin: req.body?.gstin });
+        if (out.error) return res.status(out.status || 400).json({ success: false, message: out.error });
+        res.json({ success: true, name: out.name, state: out.state, message: `GST number added. Details updated from the GST records (${out.name}).` });
+    } catch (error) {
+        res.status(500).json({ success: false, message: "Couldn't add the GST number. Try again." });
     }
 }
 

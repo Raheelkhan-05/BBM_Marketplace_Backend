@@ -5,7 +5,8 @@ import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireApprovedSeller } from "../middleware/requireApprovedSeller.js";
 import { authWriteLimiter } from "../middleware/rateLimiter.js";
 import {
-    listCustomers, lookupCustomer, addCustomer, bulkAddCustomers, markInvited, removeCustomer, listSalespeople, assignCustomer
+    listCustomers, lookupCustomer, addCustomer, bulkAddCustomers, markInvited, removeCustomer, listSalespeople, assignCustomer,
+    attachCustomerGst,
 } from "../controllers/sellerCustomers.controller.js";
 import { adminNotes } from "../controllers/customerNotes.controller.js";
 
@@ -18,6 +19,7 @@ router.post("/bulk", authWriteLimiter, bulkAddCustomers);
 router.post("/:id/invite", authWriteLimiter, markInvited);
 router.get("/salespeople", listSalespeople);
 router.put("/:id/assign", authWriteLimiter, assignCustomer);
+router.patch("/:id/gst", authWriteLimiter, attachCustomerGst);
 
 // Customer notes (team admins only; salespeople use /api/sales/customers/:id/notes)
 router.get("/:id/notes", adminNotes.list);

@@ -7,6 +7,7 @@ import salesActivityLogger from "../middleware/salesActivityLogger.js";
 import {
     getSummary, listMyCustomers, lookupCustomer, addCustomer,
     addCustomerContact, updateCustomerContact, deleteCustomerContact, setCustomerCity,
+    attachCustomerGst,
 } from "../controllers/sales.controller.js";
 import { listSalesEnquiries, createSalesEnquiry, updateSalesEnquiry, closeSalesEnquiry } from "../controllers/salesEnquiries.controller.js";
 import { gstAddress } from "../controllers/orderBook.controller.js";
@@ -22,6 +23,7 @@ router.get("/summary", getSummary);
 router.get("/customers", listMyCustomers);
 router.post("/customers/lookup", lookupCustomer);
 router.post("/customers", authWriteLimiter, addCustomer);
+router.patch("/customers/:id/gst", authWriteLimiter, attachCustomerGst);
 
 // Manual city for a customer whose GST records have none (the GST city always wins when present).
 router.patch("/customers/:id/city", authWriteLimiter, setCustomerCity);

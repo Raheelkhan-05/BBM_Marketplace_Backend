@@ -10,7 +10,7 @@ import { pingCustomersChanged } from "../services/salesSync.service.js";
 import { isUuid } from "../services/rfqValidation.js";
 import { cleanCity } from "../services/cityName.js";
 import { enquiryCountsFor, countKey } from "../services/enquiryHistory.service.js";
-import { resolveGstin, findExisting, addOne, backfillAddresses } from "./sellerCustomers.controller.js";
+import { resolveGstin, findExisting, addOne, addManualOne, attachGst, backfillAddresses } from "./sellerCustomers.controller.js";
 import {
     loadContacts, contactDto, parseContact, parseContactList, saveContact, updateContact, deleteContact, addressText, MAX_CONTACTS,
 } from "../services/customerContacts.service.js";
@@ -156,13 +156,12 @@ export async function lookupCustomer(req, res) {
 
 const hasText = (c) => ["name", "phone", "email"].some((k) => String(c?.[k] || "").trim());
 
-// POST /api/sales/customers { gstin, city?, contacts: [{ name?, phone?, email? }] }   (old form { name, phone, email } still works)
 export async function addCustomer(req, res) {
     try {
         const { sellerId, companyId, actorId, teamId } = req.sales;
         if (!sellerId) return res.status(409).json({ success: false, message: "Your company isn't set up to sell yet." });
 
-        const raw = Array.isArray(req.body?.contacts) ? req.body.contacts : [{ name: req.body?.name, phone: req.body?.phone, email: req.body?.email }];
+        const raw = Array.isArray(req.body?.contacts) ? req.body.contacts : [{ name: req.body?.contactName, phone: req.body?.phone, email: req.body?.email }];
         const parsed = parseContactList(raw.filter(hasText));
         if (parsed.error) return res.status(400).json({ success: false, message: parsed.error });
         if (!parsed.list.length) return res.status(400).json({ success: false, message: "Add at least one contact with a mobile number or an email." });
@@ -171,10 +170,12 @@ export async function addCustomer(req, res) {
         const manualCity = cleanCity(rawCity);
         if (rawCity && manualCity.length < 2) return res.status(400).json({ success: false, message: "Enter a valid city name." });
 
-        const out = await addOne(sellerId, companyId, req.body?.gstin, "gst", {
-            assigned_to: actorId, assigned_by: actorId, assigned_kind: "self", assigned_at: new Date().toISOString(),
-            contacts: parsed.list,
-        });
+        const gstinRaw = String(req.body?.gstin || "").trim();
+        const assign = { assigned_to: actorId, assigned_by: actorId, assigned_kind: "self", assigned_at: new Date().toISOString() };
+        const out = gstinRaw
+            ? await addOne(sellerId, companyId, gstinRaw, "gst", { ...assign, contacts: parsed.list })
+            : await addManualOne(sellerId, req.body?.name, { ...assign, contacts: parsed.list, manual_city: manualCity || null });
+
         if (["invalid", "self"].includes(out.result)) return res.status(400).json({ success: false, message: out.message });
         if (out.result === "error") return res.status(500).json({ success: false, message: out.message });
         if (out.result === "exists") {
@@ -184,8 +185,7 @@ export async function addCustomer(req, res) {
             });
         }
 
-        // The typed city is kept separately; the GST city (seller_customers.city) always takes priority over it.
-        if (manualCity && out.gstin) {
+        if (gstinRaw && manualCity && out.gstin) {
             try {
                 const { error: cErr } = await supabase.from("seller_customers").update({ manual_city: manualCity })
                     .eq("seller_id", sellerId).eq("gstin", out.gstin);
@@ -197,15 +197,48 @@ export async function addCustomer(req, res) {
         await logActivity({
             teamId, actorId, actorRole: "member", category: "sales", action: "sales.customer_added",
             label: `Added customer ${out.name}`, entityType: "customer", entityId: out.customer?.id,
-            meta: { link: "/sell/customers", gstin: out.gstin },
+            meta: { link: "/sell/customers", gstin: out.gstin || null },
         });
         res.json({
             success: true, result: out.result, name: out.name,
-            message: out.result === "added" ? `${out.name} added to your customers.` : `${out.name} saved. They aren't on BBM yet.`,
+            message: out.result === "added" ? `${out.name} added to your customers.`
+                : out.result === "saved" ? `${out.name} saved. Add their GST number any time to verify the details.`
+                    : `${out.name} saved. They aren't on BBM yet.`,
         });
     } catch (e) {
         console.error("[sales] add failed:", e?.message || e);
         res.status(500).json({ success: false, message: "Couldn't add this customer. Try again." });
+    }
+}
+
+// PATCH /api/sales/customers/:id/gst { gstin } → returns the refreshed customer card
+export async function attachCustomerGst(req, res) {
+    try {
+        const own = await ownCustomer(req, res); if (!own) return;
+        const { sellerId, companyId, actorId, teamId } = req.sales;
+        const out = await attachGst({ sellerId, companyId, row: own, rawGstin: req.body?.gstin });
+        if (out.error) return res.status(out.status || 400).json({ success: false, message: out.error });
+
+        const { data: fresh, error } = await supabase.from("seller_customers").select(COLS).eq("id", own.id).eq("seller_id", sellerId).single();
+        if (error) throw error;
+        const [stats, contactMap, enq] = await Promise.all([
+            statsFor(sellerId, fresh.customer_user_id ? [fresh.customer_user_id] : []),
+            loadContacts([fresh.id]),
+            enquiryCountsFor({ ownerId: companyId, actorId, customers: [{ gstin: fresh.gstin, name: fresh.business_name }] }),
+        ]);
+        await logActivity({
+            teamId, actorId, actorRole: "member", category: "sales", action: "sales.customer_gst_added",
+            label: `Added GST number to ${out.name}`, entityType: "customer", entityId: own.id,
+            meta: { link: "/sell/customers", gstin: fresh.gstin },
+        });
+        res.json({
+            success: true,
+            customer: toDto(fresh, stats.get(fresh.customer_user_id), contactMap.get(fresh.id), enq.get(countKey({ gstin: fresh.gstin, name: fresh.business_name })) || 0),
+            message: `GST number added. Details updated from the GST records (${out.name}).`,
+        });
+    } catch (e) {
+        console.error("[sales] attach gst failed:", e?.message || e);
+        res.status(500).json({ success: false, message: "Couldn't add the GST number. Try again." });
     }
 }
 
@@ -215,7 +248,7 @@ async function ownCustomer(req, res) {
     if (!sellerId) { res.status(409).json({ success: false, message: "Your company isn't set up to sell yet." }); return null; }
     const id = req.params.id;
     if (!isUuid(id)) { res.status(404).json({ success: false, message: "Customer not found." }); return null; }
-    const { data, error } = await supabase.from("seller_customers").select("id, city")
+    const { data, error } = await supabase.from("seller_customers").select("id, city, gstin, business_name, customer_user_id, assigned_to")
         .eq("id", id).eq("seller_id", sellerId).eq("assigned_to", actorId).maybeSingle();
     if (error) throw error;
     if (!data) { res.status(404).json({ success: false, message: "Customer not found." }); return null; }
