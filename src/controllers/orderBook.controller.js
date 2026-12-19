@@ -277,6 +277,33 @@ async function listCounts(scope, f) {
     }));
 }
 
+/* ------------------------------ money in the list ------------------------------ */
+// The same search the list uses, kept in one place so the list and its total always agree.
+const applySearch = (query, q) =>
+    q ? query.or(`customer_name.ilike.%${q}%,order_no.ilike.%${q}%,customer_gstin.ilike.%${q}%,po_number.ilike.%${q}%`) : query;
+
+// Total value behind the current filters (date + salesperson + search), split by status.
+// The database adds it up over ALL matching orders, so it never depends on how many rows the page has loaded.
+// `amount` is the total for the status tab that is open (all statuses when none).
+async function listAmounts(scope, f, q, status) {
+    const { data, error } = await supabase.rpc("order_book_totals", {
+        p_company: scope.companyId,
+        p_salesperson: scope.salespersonId || f.salesperson || null,
+        p_from: f.fromIso || null,
+        p_to: f.toIso || null,
+        p_q: q || null,
+    });
+    if (error) throw error;
+
+    const cents = {};
+    for (const r of data || []) cents[r.st] = Math.round((Number(r.amt) || 0) * 100);   // whole paise: no rounding drift
+    const money = (c) => Number(((c || 0) / 100).toFixed(2));
+    const amounts = {};
+    for (const s of STATUSES) amounts[s] = money(cents[s]);
+    const all = Object.values(cents).reduce((a, c) => a + c, 0);
+    return { amount: status ? amounts[status] ?? 0 : money(all), amounts };
+}
+
 // Real names of the salespeople, read from their profiles (fixes the generic "Salesperson" label, old orders too).
 async function nameMap(rows) {
     const ids = [...new Set((rows || []).map((r) => r.salesperson_id).filter(Boolean))];
@@ -320,13 +347,14 @@ async function listFor(req, res, scope) {
         let query = supabase.from("order_book_orders").select(`${LIST_COLS}, po_number`, { count: "exact" }).eq("company_id", scope.companyId);
         query = applyListFilters(query, scope, f);
         if (status) query = query.eq("status", status);
-        if (q) query = query.or(`customer_name.ilike.%${q}%,order_no.ilike.%${q}%,customer_gstin.ilike.%${q}%,po_number.ilike.%${q}%`);
+        query = applySearch(query, q);
         query = query.order("last_activity_at", { ascending: false }).order("id", { ascending: true }).range(offset, offset + limit - 1);
 
         const first = offset === 0;
-        const [list, countRows] = await Promise.all([
+        const [list, countRows, money] = await Promise.all([
             query,
             first ? listCounts(scope, f) : null,
+            first ? listAmounts(scope, f, q, status).catch((e) => { console.error("[order book] amount failed:", e?.message || e); return null; }) : null,
         ]);
         if (list.error) throw list.error;
 
@@ -337,7 +365,10 @@ async function listFor(req, res, scope) {
             return { ...d, salespersonName: names.get(r.salesperson_id) || d.salespersonName };
         });
         const body = { success: true, items, total: list.count ?? items.length, hasMore: offset + items.length < (list.count ?? 0) };
-        if (first) body.counts = countsOf(countRows);
+        if (first) {
+            body.counts = countsOf(countRows);
+            if (money) { body.amount = money.amount; body.amounts = money.amounts; }
+        }
         res.json(body);
     } catch (e) { oops(res, e); }
 }
