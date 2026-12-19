@@ -5,9 +5,11 @@
 // Preserved exports:
 //   sendWhatsAppText, sendWhatsAppTemplate, sendOrderUpdateWhatsApp, sendSalesQuotationWhatsApp,
 //   sendOrderPlacedWhatsApp, sendOrderProcessedWhatsApp, sendSalespersonCopyWhatsApp,
-//   sendDispatcherOrderWhatsApp, sendSalesChatWhatsApp
-// New exports:
+//   sendDispatcherOrderWhatsApp, sendSalesChatWhatsApp, sendProductQaWhatsApp,
 //   sendOrderShippedWhatsApp, sendOrderCompletedWhatsApp, sendOrderCancelledWhatsApp
+// New exports (delivery tracking):
+//   queueWhatsAppText  - same as sendWhatsAppText, but returns { logId, done } immediately
+//   getQueueStats      - live queue numbers for the admin "WhatsApp Delivery" page
 //
 // RELIABILITY
 //   - Messages go out one at a time (the gateway is one WhatsApp session) with a small gap between them.
@@ -17,11 +19,20 @@
 //   - Failures are logged with console.error. After several failures in a row an ALERT is logged, and retries are
 //     reduced to a single attempt so a dead gateway can't block the queue for minutes.
 //
+// DELIVERY TRACKING (table: whatsapp_messages, shown on the admin "WhatsApp Delivery" page)
+//   - Every message is recorded when it is queued and updated as it is sent, fails, is skipped, or is
+//     not sent because the recipient already opened the task while it was waiting ("read before send").
+//   - Task alerts record which unread messages were grouped into the one WhatsApp (pass `meta`, see queueWhatsAppText).
+//   - Logging never blocks or breaks sending.
+//
 // ENV (all optional except the two credentials)
 //   DEALSMS_ACCESS_TOKEN, DEALSMS_INSTANCE_ID, DEALSMS_BASE_URL
 //   DEALSMS_GAP_MS (1500), DEALSMS_TIMEOUT_MS (15000), DEALSMS_MAX_ATTEMPTS (3)
+//   DEALSMS_SKIP_IF_READ (true): skip a queued task alert if the person opened the task before it was sent
 //
 // Notification failures must never break order operations: nothing here throws.
+
+import { insertLog, updateLog, lastReadMs, snapshotGroup } from "./whatsappLog.service.js";
 
 // -----------------------------------------------------------------------------
 // Configuration
@@ -74,9 +85,28 @@ const brief = (value) => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// When a queued task alert finally reaches the front of the queue, check whether the person has
+// already opened the task. If so the alert is pointless: it is not sent and is logged as "read before send".
+// Set DEALSMS_SKIP_IF_READ=false to send anyway (it is still logged).
+const SKIP_IF_READ = String(process.env.DEALSMS_SKIP_IF_READ ?? "true").toLowerCase() !== "false";
+
+const iso = (ms) => new Date(ms).toISOString();
+
 let chain = Promise.resolve();
 let pending = 0;
 let consecutiveFailures = 0;
+
+/** Live numbers for the admin page. They describe THIS server process only. */
+export function getQueueStats() {
+    return {
+        pending,
+        consecutiveFailures,
+        gapMs: GAP_MS,
+        timeoutMs: TIMEOUT_MS,
+        maxAttempts: MAX_ATTEMPTS,
+        skipIfRead: SKIP_IF_READ,
+    };
+}
 
 /** Runs tasks strictly one after another, with a gap between them. A failed task never blocks the next one. */
 function enqueue(task) {
@@ -90,6 +120,12 @@ function enqueue(task) {
     });
     chain = run.catch(() => { /* a failed message must not block the queue */ }).then(() => sleep(GAP_MS));
     return run;
+}
+
+/** The gateway's own message id, if its response carries one (field names differ between gateways). */
+function providerIdOf(data) {
+    const id = data?.message_id ?? data?.messageId ?? data?.id ?? data?.data?.message_id ?? data?.data?.id ?? data?.key?.id ?? null;
+    return id == null ? null : String(id).slice(0, 200);
 }
 
 /** One HTTP attempt. Never throws. */
@@ -133,69 +169,165 @@ async function attemptSend(number, text) {
 }
 
 /**
- * Sends an ordinary WhatsApp text message through DealSMS, with retries.
- * Returns { success, attempts, data? , error?, skipped? }. Never throws.
- * `kind` is only used to label the log lines (e.g. "order_shipped").
+ * Puts a WhatsApp text in the send queue and records it in the delivery log.
+ * Returns immediately with { logId, done }: `logId` is the log row, `done` resolves with the final result
+ * ({ success, attempts, ... }) once the message has been sent, failed or skipped. Never throws.
+ *
+ * `meta` is optional. For task alerts pass { taskId, userId, userName?, taskTitle? } so the log shows which
+ * unread messages were grouped into this WhatsApp and so a message the person has already read can be skipped.
+ * Other meta keys (resendOf, resentBy, skipReadCheck, group) are used by the admin "Resend" button.
  */
-export async function sendWhatsAppText({ to, message, kind = "message" }) {
+export async function queueWhatsAppText({ to, message, kind = "message", meta = {} }) {
+    try {
+        return await queueInner({ to, message, kind, meta: meta || {} });
+    } catch (error) {
+        console.error(`[whatsapp] unexpected error while queueing kind=${kind}:`, error?.message || error);
+        return { logId: null, done: Promise.resolve({ success: false, attempts: 0, error: error?.message || "unexpected error" }) };
+    }
+}
+
+async function queueInner({ to, message, kind, meta }) {
     const number = toE164(to);
+    let text = String(message || "").trim();
+
+    // Task alerts: remember exactly which unread messages this WhatsApp covers.
+    let group = null;
+    if (meta.group) {
+        group = { items: meta.group.items || [], count: meta.group.count || 0, newestMs: null };
+    } else if (meta.taskId && meta.userId) {
+        group = await snapshotGroup(meta.taskId, meta.userId);
+    }
+
+    const base = {
+        kind,
+        to_number: number,
+        recipient_user_id: meta.userId || null,
+        recipient_name: meta.userName || group?.userName || null,
+        task_id: meta.taskId || null,
+        task_title: meta.taskTitle || group?.taskTitle || null,
+        message: text,
+        group_count: group?.count || 0,
+        group_items: group?.items || [],
+        resend_of: meta.resendOf || null,
+    };
+
+    const skipNow = async (reason, error, logLine) => {
+        console.warn(logLine);
+        const logId = await insertLog({ ...base, status: "skipped", skip_reason: reason, error, finished_at: iso(Date.now()) });
+        return { logId, done: Promise.resolve({ success: false, skipped: true, attempts: 0, error, logId }) };
+    };
 
     if (!number) {
-        console.warn(`[whatsapp] SKIPPED kind=${kind}: invalid phone number`, { to });
-        return { success: false, skipped: true, attempts: 0, error: "invalid phone number" };
+        return skipNow("No valid phone number", `invalid phone number: ${brief(to)}`, `[whatsapp] SKIPPED kind=${kind}: invalid phone number`);
     }
-
     if (!ACCESS_TOKEN || !INSTANCE_ID) {
-        console.error(`[whatsapp] SKIPPED kind=${kind} to=${mask(number)}: DEALSMS_ACCESS_TOKEN / DEALSMS_INSTANCE_ID not configured`);
-        return { success: false, skipped: true, attempts: 0, error: "gateway not configured" };
+        return skipNow("Gateway not configured", "gateway not configured", `[whatsapp] SKIPPED kind=${kind} to=${mask(number)}: DEALSMS_ACCESS_TOKEN / DEALSMS_INSTANCE_ID not configured`);
     }
-
-    let text = String(message || "").trim();
-    if (!text) return { success: false, skipped: true, attempts: 0, error: "empty message" };
+    if (!text) {
+        return skipNow("Empty message", "empty message", `[whatsapp] SKIPPED kind=${kind} to=${mask(number)}: empty message`);
+    }
     if (text.length > MAX_LEN) {
         console.warn(`[whatsapp] kind=${kind} to=${mask(number)}: message is ${text.length} chars, truncated to ${MAX_LEN}`);
         text = text.slice(0, MAX_LEN);
+        base.message = text;
     }
 
     const queuedAt = Date.now();
+    const logId = await insertLog({ ...base, status: "queued", queued_at: iso(queuedAt) });
 
-    return enqueue(async () => {
-        const waited = Date.now() - queuedAt;
-        if (waited > SLOW_QUEUE_MS) {
-            console.warn(`[whatsapp] SLOW QUEUE: kind=${kind} to=${mask(number)} waited ${waited}ms (${pending - 1} more queued)`);
+    const done = enqueue(async () => {
+        try {
+            const startedAt = Date.now();
+            const waited = startedAt - queuedAt;
+            if (waited > SLOW_QUEUE_MS) {
+                console.warn(`[whatsapp] SLOW QUEUE: kind=${kind} to=${mask(number)} waited ${waited}ms (${pending - 1} more queued)`);
+            }
+            await updateLog(logId, { status: "sending", started_at: iso(startedAt), queue_wait_ms: waited });
+
+            // Did the person open the task while this alert was waiting in the queue?
+            if (SKIP_IF_READ && !meta.skipReadCheck && meta.taskId && meta.userId && group?.newestMs) {
+                const readMs = await lastReadMs(meta.taskId, meta.userId);
+                if (readMs && readMs >= group.newestMs) {
+                    console.log(`[whatsapp] NOT SENT kind=${kind} to=${mask(number)}: recipient opened the task at ${iso(readMs)} before this was sent (queued=${waited}ms)`);
+                    await updateLog(logId, {
+                        status: "read_before_send",
+                        read_at: iso(readMs),
+                        skip_reason: "The recipient opened the task before this WhatsApp was sent, so it was not sent.",
+                        finished_at: iso(Date.now()),
+                        queue_wait_ms: waited,
+                    });
+                    return { success: false, skipped: true, readBeforeSend: true, attempts: 0, logId };
+                }
+            }
+
+            // If the gateway has been failing repeatedly, don't stall the queue with long retry cycles.
+            const maxAttempts = consecutiveFailures >= ALERT_AFTER_FAILURES ? 1 : MAX_ATTEMPTS;
+            const started = Date.now();
+            let attempts = 0;
+            let last = null;
+
+            while (attempts < maxAttempts) {
+                attempts += 1;
+                last = await attemptSend(number, text);
+                if (last.ok) break;
+
+                console.warn(`[whatsapp] attempt ${attempts}/${maxAttempts} failed kind=${kind} to=${mask(number)}: ${last.reason}`);
+                await updateLog(logId, { attempts, error: last.reason });
+                if (!last.retryable || attempts >= maxAttempts) break;
+                await sleep(RETRY_DELAYS_MS[attempts - 1] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1]);
+            }
+
+            const took = Date.now() - started;
+
+            if (last?.ok) {
+                consecutiveFailures = 0;
+                console.log(`[whatsapp] SENT kind=${kind} to=${mask(number)} attempts=${attempts} queued=${waited}ms took=${took}ms`);
+                await updateLog(logId, {
+                    status: "sent",
+                    attempts,
+                    error: null,
+                    send_ms: took,
+                    provider_message_id: providerIdOf(last.data),
+                    provider_response: last.data ?? null,
+                    finished_at: iso(Date.now()),
+                });
+                return { success: true, data: last.data, attempts, logId };
+            }
+
+            consecutiveFailures += 1;
+            console.error(`[whatsapp] FAILED kind=${kind} to=${mask(number)} attempts=${attempts} queued=${waited}ms took=${took}ms reason=${last?.reason}`);
+            if (consecutiveFailures % ALERT_AFTER_FAILURES === 0) {
+                console.error(`[whatsapp] ALERT: ${consecutiveFailures} messages failed in a row. Check that the DealSMS instance is connected (reconnect / re-scan QR), the token is valid and the account has credit.`);
+            }
+            await updateLog(logId, {
+                status: "failed",
+                attempts,
+                error: last?.reason || "unknown error",
+                send_ms: took,
+                provider_response: null,
+                finished_at: iso(Date.now()),
+            });
+            return { success: false, error: last?.reason || "unknown error", attempts, logId };
+        } catch (error) {
+            // Last line of defence: nothing here may throw into the caller.
+            console.error(`[whatsapp] unexpected error kind=${kind} to=${mask(number)}:`, error?.message || error);
+            await updateLog(logId, { status: "failed", error: `unexpected error: ${error?.message || error}`, finished_at: iso(Date.now()) });
+            return { success: false, error: error?.message || "unexpected error", attempts: 0, logId };
         }
-
-        // If the gateway has been failing repeatedly, don't stall the queue with long retry cycles.
-        const maxAttempts = consecutiveFailures >= ALERT_AFTER_FAILURES ? 1 : MAX_ATTEMPTS;
-        const started = Date.now();
-        let attempts = 0;
-        let last = null;
-
-        while (attempts < maxAttempts) {
-            attempts += 1;
-            last = await attemptSend(number, text);
-            if (last.ok) break;
-
-            console.warn(`[whatsapp] attempt ${attempts}/${maxAttempts} failed kind=${kind} to=${mask(number)}: ${last.reason}`);
-            if (!last.retryable || attempts >= maxAttempts) break;
-            await sleep(RETRY_DELAYS_MS[attempts - 1] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1]);
-        }
-
-        const took = Date.now() - started;
-
-        if (last?.ok) {
-            consecutiveFailures = 0;
-            console.log(`[whatsapp] SENT kind=${kind} to=${mask(number)} attempts=${attempts} queued=${waited}ms took=${took}ms`);
-            return { success: true, data: last.data, attempts };
-        }
-
-        consecutiveFailures += 1;
-        console.error(`[whatsapp] FAILED kind=${kind} to=${mask(number)} attempts=${attempts} queued=${waited}ms took=${took}ms reason=${last?.reason}`);
-        if (consecutiveFailures % ALERT_AFTER_FAILURES === 0) {
-            console.error(`[whatsapp] ALERT: ${consecutiveFailures} messages failed in a row. Check that the DealSMS instance is connected (reconnect / re-scan QR), the token is valid and the account has credit.`);
-        }
-        return { success: false, error: last?.reason || "unknown error", attempts };
     });
+
+    return { logId, done };
+}
+
+/**
+ * Sends an ordinary WhatsApp text message through DealSMS, with retries.
+ * Returns { success, attempts, logId, data? , error?, skipped?, readBeforeSend? }. Never throws.
+ * `kind` labels the log lines and the admin page (e.g. "order_shipped").
+ * `meta` is optional, see queueWhatsAppText.
+ */
+export async function sendWhatsAppText({ to, message, kind = "message", meta }) {
+    const queued = await queueWhatsAppText({ to, message, kind, meta });
+    return queued.done;
 }
 
 // -----------------------------------------------------------------------------
