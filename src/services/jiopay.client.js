@@ -334,7 +334,10 @@ async function command(fields) {
     if (cfg.aggregatorId) withHash.aggregatorID = cfg.aggregatorId;
     withHash.secureHash = computeHash(withHash);
     const { data } = await post("/pg/api/command", { form: withHash });
-    const hashValid = verifyPayloadHash(data, { exclude: COMMAND_HASH_EXCLUDE });
+    // const hashValid = verifyPayloadHash(data, { exclude: COMMAND_HASH_EXCLUDE });
+    const hashValid =
+        verifyPayloadHash(data, { exclude: COMMAND_HASH_EXCLUDE }) ||
+        verifyPayloadHash(data);
     const normalized = normalizeGatewayPayload(data);
     if (normalized.merchantTxnNo && normalized.merchantTxnNo !== fields.merchantTxnNo) {
         throw new JiopayError("TXN_MISMATCH", "Gateway answered for a different transaction number");

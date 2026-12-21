@@ -41,6 +41,10 @@ export const isValidRef = (s) => typeof s === "string" && REF_RE.test(s);
 const LIVE = ["created", "initiated", "pending"];
 const inr = (paise) => `₹${((Number(paise) || 0) / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
 
+// Paid at least what we asked: treat the extra as gateway charges. Less stays a mismatch.
+const settledAmount = (reported, expected) =>
+    reported != null && reported >= expected ? expected : reported;
+
 async function safely(label, fn) {
     try { await fn(); } catch (e) { console.error(`[payments] ${label} failed:`, e?.message || e); }
 }
@@ -493,7 +497,8 @@ export async function handleWebhook(payload) {
 
     const n = normalizeGatewayPayload(payload);
     let outcome = classifyCode(n.code);
-    let amountPaise = n.amountPaise;
+    const expected = Number(attempt.amount_paise);
+    let amountPaise = settledAmount(n.amountPaise, expected);
 
     if (outcome === "success" && cfg.confirmWebhookWithStatus) {
         let s;
@@ -508,9 +513,10 @@ export async function handleWebhook(payload) {
             console.warn("[payments] webhook claimed success but the status API did not confirm:", ref, s.code, "txnStatus=", s.txnStatus, "hashValid=", s.hashValid);
             await alertAdmins("Webhook success not confirmed by status API", `Attempt ${ref}: webhook said success, status API said "${s.code || "unknown"}". Not applied; it will be re-checked automatically.`);
             outcome = "pending";
-        } else if (s.amountPaise != null && n.amountPaise != null && s.amountPaise !== n.amountPaise) {
+        } else if (s.amountPaise != null && n.amountPaise != null && settledAmount(s.amountPaise, expected) !== amountPaise) {
             amountPaise = null; // the two answers disagree -> force the mismatch path
         }
+
     }
 
     const result = await processOutcome({
@@ -565,7 +571,9 @@ export async function reconcileAttempt({ id, ref, amountPaise, status, expiresAt
         console.log("[payments] still pending:", ref, "code=", s.code, "txnStatus=", s.txnStatus, "hashValid=", s.hashValid);
     }
 
-    const amount = outcome === "success" ? (s.amountPaise ?? amountPaise) : (s.amountPaise ?? null);
+    const amount = outcome === "success"
+        ? settledAmount(s.amountPaise ?? amountPaise, amountPaise)
+        : (s.amountPaise ?? null);
     const result = await processOutcome({
         ref, source: "status_check", outcome, code: s.code, message: s.message,
         gatewayTxnId: s.gatewayTxnId, paymentMode: s.paymentMode, amountPaise: amount, payload: s.raw,
