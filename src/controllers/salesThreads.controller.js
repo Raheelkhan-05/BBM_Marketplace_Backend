@@ -1545,132 +1545,78 @@ export async function updateThread(req, res) {
     }
 }
 
-// ---- PATCH /sales/threads/:id/product -----------------------------------------------------------------
+async function hasQuote(enquiryId) {
+    const { count, error } = await supabase.from("sales_quotes")
+        .select("id", { count: "exact", head: true }).eq("enquiry_id", enquiryId);
+    if (error) throw error;
+    return count > 0;
+}
 
+// ---- PATCH /sales/threads/:id/product (add or change, until a quotation exists) ----
 export async function setThreadProduct(req, res) {
     try {
-        const {
-            actorId,
-            actorName,
-            ownerId,
-            sellerId,
-        } = getSalesActor(req);
-
+        const { actorId, actorName, ownerId, sellerId } = getSalesActor(req);
         const row = await loadThread(req, res);
         if (!row) return;
 
-        if (row.product_name) {
-            return fail(
-                res,
-                409,
-                "This enquiry already has a product. It can't be changed."
-            );
-        }
-
-        if (row.status === "closed") {
-            return fail(
-                res,
-                409,
-                "This enquiry is closed. Reopen it to add a product."
-            );
+        if (row.status === "closed") return fail(res, 409, "This enquiry is closed. Reopen it to change the product.");
+        const had = !!row.product_name;
+        if (had && await hasQuote(row.id)) {
+            return fail(res, 409, "A quotation has already been sent, so the product can't be changed.");
         }
 
         const b = req.body || {};
         const r = await readProduct(b, sellerId);
+        if (r.error) return fail(res, r.error.status, r.error.message);
+        const { product, productName, quantity, unit } = r;
 
-        if (r.error) {
-            return fail(
-                res,
-                r.error.status,
-                r.error.message
-            );
+        const specs = str(b.specifications, 2000) || null;
+        const submissionId = product?.id || null;
+        const specsChanged = specs !== (row.specifications || null);
+
+        if (had && !specsChanged && productName === row.product_name && unit === row.unit
+            && quantity === Number(row.quantity) && submissionId === (row.product_submission_id || null)) {
+            return fail(res, 400, "Nothing has changed.");
         }
 
-        const {
-            product,
-            productName,
-            quantity,
-            unit,
-        } = r;
+        const label = (name, q, u, id) => `${name} · ${Number(q)} ${u} (${id ? "store product" : "typed"})`;
+        const next = label(productName, quantity, unit, submissionId);
+        const body = had
+            ? `Product updated by ${actorName}\nFrom: ${label(row.product_name, row.quantity, row.unit, row.product_submission_id)}\nTo: ${next}${specsChanged ? "\nSpecifications updated" : ""}`
+            : `Product added by ${actorName}: ${next}`;
 
-        const specs = str(b.specifications, 2000);
-
-        const body =
-            `Product added: ${productName} · ${quantity} ${unit}`;
-
-        const updatedAt = new Date().toISOString();
-
-        // IMPORTANT:
-        // Last updater fields belong on rfq_enquiries,
-        // not sales_thread_entries.
-        const patch = {
+        const at = new Date().toISOString();
+        let update = supabase.from("rfq_enquiries").update({
             product_name: productName,
-            product_submission_id: product?.id || null,
-
-            quantity,
-            unit,
-            pack_size: 1,
-
-            last_activity_at: updatedAt,
-            last_entry_preview: body,
-            reminder_at: null,
-
+            product_submission_id: submissionId,
+            quantity, unit, pack_size: 1,
+            specifications: specs,
+            last_activity_at: at,
+            last_entry_preview: clipPreview(body),
             last_updated_by_actor_id: actorId,
             last_updated_by_actor_name: actorName,
+        }).eq("id", row.id);
 
-            ...(specs
-                ? { specifications: specs }
-                : {}),
-        };
-
-        // Race-safe: two quick taps cannot add two products.
-        const { data, error } = await supabase
-            .from("rfq_enquiries")
-            .update(patch)
-            .eq("id", row.id)
-            .is("product_name", null)
-            .select("*")
-            .maybeSingle();
-
+        // don't overwrite a change someone else made a moment ago
+        update = had ? update.eq("product_name", row.product_name) : update.is("product_name", null);
+        const { data, error } = await update.select("*").maybeSingle();
         if (error) throw error;
+        if (!data) return fail(res, 409, "Someone just changed this product. Refresh and try again.");
 
-        if (!data) {
-            return fail(
-                res,
-                409,
-                "A product was just added to this enquiry. Refresh to see it."
-            );
-        }
-
-        const {
-            data: entryRow,
-            error: eErr,
-        } = await supabase
-            .from("sales_thread_entries")
-            .insert({
-                enquiry_id: row.id,
-                author_id: actorId,
-                author_name: actorName,
-                kind: "system",
-                body,
-                created_at: updatedAt,
-            })
-            .select("*")
-            .single();
-
+        const { data: entryRow, error: eErr } = await supabase.from("sales_thread_entries").insert({
+            enquiry_id: row.id, author_id: actorId, author_name: actorName,
+            kind: "system", body, created_at: at,
+        }).select("*").single();
         if (eErr) throw eErr;
 
         await notify(ownerId, actorId, row.id);
-
         const [entry] = await hydrateEntries([entryRow]);
 
         res.json({
             success: true,
-            thread: dtoOf(data, {
-                quotesCount: 0,
-            }),
+            thread: dtoOf(data, { quotesCount: 0 }),
             entry,
-            message: "Product added.",
+            message: had ? "Product updated." : "Product added.",
         });
     } catch (e) {
         oops(res, e);
@@ -2566,6 +2512,10 @@ export async function sendQuote(req, res) {
                 409,
                 "Add the product to this enquiry before sending a quotation."
             );
+        }
+
+        if (!loaded.product_submission_id && !(await hasQuote(loaded.id))) {
+            return fail(res, 409, "Choose this product from your store before sending a quotation.");
         }
 
         if (!sellerId) {
