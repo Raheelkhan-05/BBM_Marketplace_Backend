@@ -403,6 +403,7 @@ export async function listMonitorEnquiries(req, res) {
                 quantity: r.quantity ?? null,
                 unit: r.unit || "",
                 hasProduct: !!r.product_name,
+                isService: !!r.is_service,
                 kind: r.sales_kind || "enquiry",
                 // "open" | "closed" only. The won / lost result lives in `outcome`.
                 // (The page checks status === "closed" and then outcome, so sending "won"/"lost"

@@ -144,6 +144,7 @@ export function threadDto(row, extra = {}) {
         hasProduct,
         kind: row.sales_kind || "enquiry",
         heat: row.sales_heat || null,
+        isService: !!row.is_service,
         specifications: row.specifications || "",
         status: row.status === "closed" ? "closed" : "open",
         createdAt: row.created_at,

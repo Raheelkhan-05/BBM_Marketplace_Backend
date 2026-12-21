@@ -106,6 +106,17 @@ const TS_RE = /^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}(:?\d{2})?)$/;
 
 const STATUS_FILTERS = ["open", "won", "lost", "reminder", "cold", "unread"];
 const KIND_COLD = "cold_call";
+const SERVICE_TITLE_MAX = 120;
+
+// A service enquiry has a title (kept in product_name, so search, lists and history work) and no quantity.
+function readService(b) {
+    const title = str(b.title ?? b.productName, 500).replace(/\s+/g, " ");
+    if (title.length < 2) return { error: { status: 400, message: "Enter the service title." } };
+    if (title.length > SERVICE_TITLE_MAX) {
+        return { error: { status: 400, message: `Keep the service title within ${SERVICE_TITLE_MAX} characters.` } };
+    }
+    return { product: null, productName: title, quantity: null, unit: null };
+}
 
 const NOTE_MAX = 4000;
 const REMINDER_MAX_MS = 366 * 24 * 60 * 60 * 1000;
@@ -994,6 +1005,7 @@ export async function createThread(req, res) {
 
         const b = req.body || {};
         const cold = b.kind === KIND_COLD;
+        const service = b.isService === true;
 
         let customerName = str(b.customerName, 160);
         const gstin = cleanGstin(b.customerGstin);
@@ -1067,7 +1079,7 @@ export async function createThread(req, res) {
                 );
             }
         } else {
-            const r = await readProduct(b, sellerId);
+            const r = service ? readService(b) : await readProduct(b, sellerId);
 
             if (r.error) {
                 return fail(
@@ -1151,6 +1163,7 @@ export async function createThread(req, res) {
                     : "Enquiry created",
 
                 ...(cold ? { sales_kind: KIND_COLD } : {}),
+                ...(service ? { is_service: true } : {}),
             })
             .select("*")
             .single();
@@ -1165,7 +1178,7 @@ export async function createThread(req, res) {
         });
         const entries = cold
             ? [entry("system", "Cold call logged", now), entry("note", note, new Date(t0 + 1).toISOString())]
-            : [entry("system", `Enquiry created: ${productName} · ${quantity} ${unit}`, now)];
+            : [entry("system", service ? `Service enquiry created: ${productName}` : `Enquiry created: ${productName} · ${quantity} ${unit}`, now)];
 
         const { error: eErr } = await supabase.from("sales_thread_entries").insert(entries);
         if (eErr) {
@@ -1553,6 +1566,45 @@ async function hasQuote(enquiryId) {
 }
 
 // ---- PATCH /sales/threads/:id/product (add or change, until a quotation exists) ----
+async function setServiceDetails(req, res, row, { actorId, actorName, ownerId }) {
+    const r = readService(req.body || {});
+    if (r.error) return fail(res, r.error.status, r.error.message);
+
+    const title = r.productName;
+    const details = str(req.body?.specifications, 2000) || null;
+    const had = !!row.product_name;
+    const titleChanged = title !== row.product_name;
+    if (had && !titleChanged && details === (row.specifications || null)) return fail(res, 400, "Nothing has changed.");
+
+    const body = !had ? `Service added by ${actorName}: ${title}`
+        : titleChanged ? `Service updated by ${actorName}\nFrom: ${row.product_name}\nTo: ${title}`
+            : `Service details updated by ${actorName}`;
+
+    const at = new Date().toISOString();
+    let update = supabase.from("rfq_enquiries").update({
+        product_name: title,
+        specifications: details,
+        last_activity_at: at,
+        last_entry_preview: clipPreview(body),
+        last_updated_by_actor_id: actorId,
+        last_updated_by_actor_name: actorName,
+    }).eq("id", row.id);
+    update = had ? update.eq("product_name", row.product_name) : update.is("product_name", null);
+
+    const { data, error } = await update.select("*").maybeSingle();
+    if (error) throw error;
+    if (!data) return fail(res, 409, "Someone just changed this service. Refresh and try again.");
+
+    const { data: entryRow, error: eErr } = await supabase.from("sales_thread_entries")
+        .insert({ enquiry_id: row.id, author_id: actorId, author_name: actorName, kind: "system", body, created_at: at })
+        .select("*").single();
+    if (eErr) throw eErr;
+
+    await notify(ownerId, actorId, row.id);
+    const [entry] = await hydrateEntries([entryRow]);
+    res.json({ success: true, thread: dtoOf(data, { quotesCount: 0 }), entry, message: had ? "Service updated." : "Service added." });
+}
+
 export async function setThreadProduct(req, res) {
     try {
         const { actorId, actorName, ownerId, sellerId } = getSalesActor(req);
@@ -1560,6 +1612,7 @@ export async function setThreadProduct(req, res) {
         if (!row) return;
 
         if (row.status === "closed") return fail(res, 409, "This enquiry is closed. Reopen it to change the product.");
+        if (row.is_service) return await setServiceDetails(req, res, row, { actorId, actorName, ownerId });
         const had = !!row.product_name;
         if (had && await hasQuote(row.id)) {
             return fail(res, 409, "A quotation has already been sent, so the product can't be changed.");
@@ -2504,6 +2557,10 @@ export async function sendQuote(req, res) {
                 409,
                 "This enquiry is closed. Reopen it to send a quotation."
             );
+        }
+
+        if (loaded.is_service) {
+            return fail(res, 409, "Quotations aren't available for service enquiries.");
         }
 
         if (!loaded.product_name) {
