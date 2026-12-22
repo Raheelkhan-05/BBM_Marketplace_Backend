@@ -137,8 +137,9 @@ function applyFilters(q, f) {
     if (f.typeId === "none") q = q.is("type_id", null); else if (isUuid(f.typeId)) q = q.eq("type_id", f.typeId);
     if (f.statusId === "none") q = q.is("status_id", null); else if (isUuid(f.statusId)) q = q.eq("status_id", f.statusId);
     if (isUuid(f.assigneeId)) q = q.eq("assigned_to", f.assigneeId);
-    const s = safeSearch(f.q);
-    if (s) q = q.or(`title.ilike.%${s}%,description.ilike.%${s}%,assigned_to_name.ilike.%${s}%,created_by_name.ilike.%${s}%`);
+    for (const word of safeSearch(f.q).replace(/\+91[\s-]*/g, "").split(/\s+/).filter(Boolean).slice(0, 6)) {
+        q = q.ilike("task_search", `%${word}%`);
+    }
     return q;
 }
 
@@ -163,7 +164,7 @@ export async function listTasks(req, res) {
         const first = offset === 0;
         const [list, ...cnt] = await Promise.all([
             q,
-            ...(first ? TABS.map((t) => applyTab(scoped(c, all, "id", { count: "exact", head: true }), t, c, all, today, unreadIds)) : []),
+            ...(first ? TABS.map((t) => applyFilters(applyTab(scoped(c, all, "id", { count: "exact", head: true }), t, c, all, today, unreadIds), req.query)) : []),
         ]);
         if (list.error) throw list.error;
 
