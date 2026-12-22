@@ -21,7 +21,7 @@ router.get("/salespeople", listSalespeople);
 router.put("/:id/assign", authWriteLimiter, assignCustomer);
 router.patch("/:id/gst", authWriteLimiter, attachCustomerGst);
 
-// Customer notes (team admins only; salespeople use /api/sales/customers/:id/notes)
+// Customer notes (anyone with access to Grow > Customers; salespeople use /api/sales/customers/:id/notes)
 router.get("/:id/notes", adminNotes.list);
 router.post("/:id/notes", authWriteLimiter, adminNotes.add);
 router.post("/:id/notes/attachments/sign", authWriteLimiter, adminNotes.sign);

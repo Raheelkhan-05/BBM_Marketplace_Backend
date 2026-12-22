@@ -1,7 +1,7 @@
 // controllers/customerNotes.controller.js
 // One handler set, two entry doors:
 //   salesNotes : /api/sales/customers/:id/notes          -> only the salesperson the customer is assigned to now
-//   adminNotes : /api/seller/customers/:id/notes         -> team admins / owner (any customer of the seller)
+//   adminNotes : /api/seller/customers/:id/notes         -> anyone with access to Grow > Customers (any customer of the seller)
 import { cached } from "../services/cache.service.js";
 import { loadSalesperson } from "../services/salespersonCopy.service.js";
 import { getTeamContext } from "../services/team.service.js";
@@ -30,13 +30,13 @@ async function salesCtx(req, res) {
     return { sellerId: s.sellerId, customer, actorId: s.actorId, actorName: await nameOf(s.actorId, "Salesperson"), isAdmin: false, companyId: s.companyId };
 }
 
+// Anyone who can reach Grow > Customers can read and add notes. Admin status only affects deleting.
 async function adminCtx(req, res) {
     const actorId = req.actor?.id || req.user.id;
     const team = await getTeamContext(actorId);
-    if (!team?.isAdmin) { fail(res, 403, "Only your team admin can open customer notes here."); return null; }
     const customer = await svc.loadCustomer(req.sellerId, req.params.id);
     if (!customer) { fail(res, 404, "Customer not found."); return null; }
-    return { sellerId: req.sellerId, customer, actorId, actorName: await nameOf(actorId, "Admin"), isAdmin: true, companyId: req.user.id };
+    return { sellerId: req.sellerId, customer, actorId, actorName: await nameOf(actorId, "Team member"), isAdmin: !!team?.isAdmin, companyId: req.user.id };
 }
 
 function make(resolve) {
