@@ -167,10 +167,26 @@ export async function listTasks(req, res) {
         ]);
         if (list.error) throw list.error;
 
+        const ids = (list.data || []).map((r) => r.id);
+        const nextReminder = new Map();
+        if (ids.length) {
+            const { data, error } = await db.from("task_reminders")
+                .select("task_id, remind_at, task_reminder_targets!inner(user_id)")
+                .in("task_id", ids).is("deleted_at", null)
+                .eq("task_reminder_targets.user_id", c.actorId)
+                .gt("remind_at", new Date().toISOString())
+                .order("remind_at");
+            if (error) console.error("[tasks] reminders failed:", error.message);   // the list still loads
+            (data || []).forEach((x) => { if (!nextReminder.has(x.task_id)) nextReminder.set(x.task_id, x.remind_at); });
+        }
+
         const items = (list.data || []).map((r) => {
             const mine = r.task_participants?.[0];
             const u = unread.get(r.id) || { unread: 0, mentions: 0 };
-            return { ...T.taskDto(r), ...u, myRole: mine?.role || null, myPending: !!mine && !mine.accepted_at && r.state !== "completed" };
+            return {
+                ...T.taskDto(r), ...u, myRole: mine?.role || null, myPending: !!mine && !mine.accepted_at && r.state !== "completed",
+                nextReminderAt: r.state === "completed" ? null : nextReminder.get(r.id) || null
+            };
         });
         const body = { success: true, items, total: list.count ?? items.length, hasMore: offset + items.length < (list.count ?? 0) };
         if (first) body.counts = Object.fromEntries(TABS.map((t, i) => [t, cnt[i]?.count || 0]));
