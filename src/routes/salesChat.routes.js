@@ -7,6 +7,10 @@ import {
     getUnread, listInbox, getThread, getParticipants, getCandidates, postMessage, markThreadRead,
     addParticipant, removeParticipant, signAttachment,
 } from "../controllers/salesChat.controller.js";
+import { listReminders, createReminder, updateReminder, deleteReminder } from "../controllers/salesReminders.controller.js";
+import { startSalesReminderScheduler } from "../services/salesReminderScheduler.service.js";
+
+startSalesReminderScheduler();
 
 const router = Router();
 router.use(requireAuth);
@@ -22,5 +26,10 @@ router.post("/threads/:id/read", markThreadRead);
 router.post("/threads/:id/participants", authWriteLimiter, addParticipant);
 router.delete("/threads/:id/participants/:userId", authWriteLimiter, removeParticipant);
 router.post("/threads/:id/attachments/sign", authWriteLimiter, signAttachment);
+
+router.get("/threads/:id/reminders", listReminders);
+router.post("/threads/:id/reminders", authWriteLimiter, createReminder);
+router.patch("/threads/:id/reminders/:reminderId", authWriteLimiter, updateReminder);
+router.delete("/threads/:id/reminders/:reminderId", authWriteLimiter, deleteReminder);
 
 export default router;
