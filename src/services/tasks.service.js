@@ -63,6 +63,7 @@ export const taskDto = (r) => ({
     createdById: r.created_by, createdByName: r.created_by_name,
     assigneeId: r.assigned_to, assigneeName: r.assigned_to_name, assigneeAcceptedAt: r.assignee_accepted_at,
     submittedAt: r.submitted_at, completedAt: r.completed_at,
+    completionCount: r.completion_count || 0, reopenedAt: r.reopened_at || null,
     createdAt: r.created_at, lastActivityAt: r.last_activity_at, lastMessageAt: r.last_message_at,
     lastPreview: r.last_preview || "", lastUpdatedByName: r.last_updated_by_name || "",
     selfAssigned: r.created_by === r.assigned_to,

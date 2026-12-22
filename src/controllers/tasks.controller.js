@@ -11,7 +11,8 @@ import { emitToUser } from "../services/realtimeBroadcast.js";
 
 const { str, text, isDate, todayIST, addInterval, fmtDay } = T;
 const NIL = "00000000-0000-0000-0000-000000000000";
-const TABS = ["active", "unread", "pending", "review", "submitted", "overdue", "completed"];
+// "open" = still to be worked on: neither submitted for review nor completed
+const TABS = ["active", "open", "unread", "pending", "review", "submitted", "overdue", "completed"];
 const TS_RE = /^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}(:?\d{2})?)$/;
 const COLOR_RE = /^#[0-9a-f]{6}$/i;
 const PAGE_MAX = 100;
@@ -115,6 +116,7 @@ function scoped(c, all, select, opts) {
 
 function applyTab(q, tab, c, all, today, unreadIds) {
     switch (tab) {
+        case "open": return q.eq("state", "open");
         case "completed": return q.eq("state", "completed");
         case "submitted": return q.eq("state", "submitted");
         case "overdue": return q.eq("state", "open").eq("frequency", "one_time").lt("due_date", today);
@@ -590,8 +592,8 @@ function cleanAttachments(list, taskId, allowed = (p) => p.startsWith(`tasks/${t
     const out = [];
     for (const a of list) {
         const path = typeof a?.path === "string" ? a.path : "";
+        // `allowed` already limits the folder (the task's own, a draft, or a file already on the task)
         if (!allowed(path) || path.includes("..") || path.length > 200) return null;
-        if (!path.startsWith(`tasks/${taskId}/`) || path.includes("..") || path.length > 200) return null;
         const w = Math.round(Number(a.width)), h = Math.round(Number(a.height));
         out.push({
             path, name: str(a.name, 150) || "file", type: str(a.type, 100), size: Math.max(0, Math.min(Number(a.size) || 0, T.MAX_BYTES)),
