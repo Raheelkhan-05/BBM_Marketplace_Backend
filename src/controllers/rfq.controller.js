@@ -7,6 +7,9 @@ import { attachQuotes, countQuotesForBuyer } from "../services/rfqQuotes.service
 const MAX_BULK = 50;       // keep within express.json's default 100kb body limit, or raise that limit for this route
 const MAX_PENDING = 100;   // per-user cap on enquiries waiting for review
 
+// keeps rows with no source; hides internal sales enquiries, including deleted ones
+const NOT_SALES = "source.is.null,source.not.in.(sales,sales_deleted)";
+
 const safeSearch = (q) => String(q || "").replace(/[%_,()\\]/g, " ").trim().slice(0, 80);
 
 const sellerIdsOf = (req) => [...new Set([req.user.id, req.sellerId].filter(Boolean))];
@@ -49,7 +52,7 @@ export async function listEnquiries(req, res) {
         if (scope === "mine") {
             query = query
                 .eq("buyer_id", req.user.id)
-                .or("source.is.null,source.neq.sales") // hide internal sales enquiries (keeps rows with no source)
+                .or(NOT_SALES)
                 .order("created_at", { ascending: false });
             if (RFQ_STATUSES.includes(req.query.status)) query = query.eq("status", req.query.status);
         } else {
@@ -100,7 +103,7 @@ export async function getEnquiry(req, res) {
         const userId = req.user?.id || null;
         const mine = !!userId && data?.buyer_id === userId;
         const publicStatus = data && ["approved", "closed"].includes(data.status) && data.visibility !== "private";
-        if (!data || (!mine && !publicStatus)) {
+        if (!data || data.source === "sales_deleted" || (!mine && !publicStatus)) {
             return res.status(404).json({ success: false, message: "Enquiry not found." });
         }
 
@@ -200,7 +203,7 @@ export async function updateOwnEnquiry(req, res) {
         const { data: current, error: curErr } = await supabase
             .from("rfq_enquiries").select("id, status, source").eq("id", id).eq("buyer_id", req.user.id).maybeSingle();
         if (curErr) throw curErr;
-        if (!current) return res.status(404).json({ success: false, message: "Enquiry not found." });
+        if (!current || current.source === "sales_deleted") return res.status(404).json({ success: false, message: "Enquiry not found." });
         if (current.source === "sales") {
             return res.status(409).json({ success: false, message: "This enquiry is managed by your salesperson in the Sales workspace." });
         }
@@ -234,6 +237,7 @@ export async function closeOwnEnquiry(req, res) {
             .from("rfq_enquiries")
             .update({ status: "closed" })
             .eq("id", id).eq("buyer_id", req.user.id)
+            .or(NOT_SALES)
             .in("status", ["pending_review", "approved"])
             .select("*").maybeSingle();
         if (error) throw error;

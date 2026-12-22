@@ -589,18 +589,8 @@ export async function listThreads(req, res) {
                     query = query.is("eff_city_key", null);
                 }
 
-                if (q) {
-                    let cityGst = "";
-                    if (sellerId) {
-                        const { data: hit, error: cErr } = await supabase
-                            .from("seller_customers").select("gstin")
-                            .eq("seller_id", sellerId).or(`city.ilike.%${q}%,manual_city.ilike.%${q}%`).not("gstin", "is", null).limit(300);
-                        if (cErr) throw cErr;
-                        const g = [...new Set((hit || []).map((h) => h.gstin).filter((x) => GSTIN_RE.test(x)))];
-                        if (g.length) cityGst = `,customer_gstin.in.(${g.join(",")})`;
-                    }
-                    // a second .or() is AND-ed with the scope .or() above
-                    query = query.or(`product_name.ilike.%${q}%,customer_name.ilike.%${q}%,customer_gstin.ilike.%${q}%,customer_city.ilike.%${q}%${cityGst}`);
+                for (const word of q.replace(/\+91[\s-]*/g, "").split(/\s+/).filter(Boolean).slice(0, 6)) {
+                    query = query.ilike("sales_search", `%${word}%`);
                 }
 
                 query = (status === "reminder"

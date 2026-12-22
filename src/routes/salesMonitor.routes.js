@@ -7,6 +7,7 @@ import {
     requireSalesMonitorAdmin,
     listMonitorEnquiries,
     listMonitorOrders,
+    deleteMonitorEnquiry,
 } from "../controllers/salesMonitorLists.controller.js";
 import {
     adminOverview, adminHistory, createList, updateList, deleteList, createGroup, updateGroup, deleteGroup,
@@ -28,6 +29,7 @@ router.get("/lists/history", requireSalesMonitorAdmin, adminHistory);
 router.post("/lists/groups", requireSalesMonitorAdmin, authWriteLimiter, createGroup);
 router.patch("/lists/groups/:id", requireSalesMonitorAdmin, authWriteLimiter, updateGroup);
 router.delete("/lists/groups/:id", requireSalesMonitorAdmin, authWriteLimiter, deleteGroup);
+router.delete("/enquiries/:id", requireSalesMonitorAdmin, authWriteLimiter, deleteMonitorEnquiry);
 router.post("/lists", requireSalesMonitorAdmin, authWriteLimiter, createList);
 router.patch("/lists/:id", requireSalesMonitorAdmin, authWriteLimiter, updateList);
 router.delete("/lists/:id", requireSalesMonitorAdmin, authWriteLimiter, deleteList);

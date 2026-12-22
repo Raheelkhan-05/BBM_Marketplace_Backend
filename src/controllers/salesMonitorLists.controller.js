@@ -15,6 +15,9 @@ import { getTeamContext } from "../services/team.service.js";
 import { isUuid } from "../services/rfqValidation.js";
 import { STATUSES as ORDER_STATUSES } from "../services/orderBook.service.js";
 import { parseListIds, tagDefsFor } from "../services/salesLists.service.js";
+import { syncThreadViews } from "../services/salesThreadSync.service.js";
+import { bumpVer } from "../services/cache.service.js";
+import { forgetThread } from "../services/salesChat.service.js";
 
 // Data client. Access is already restricted to company admins and every query is scoped to the company,
 // so the service client is used to make sure RLS never hides teammates' records from the admin.
@@ -200,12 +203,12 @@ function applyEnquiryCommon(query, { companyId, actorId, search, dates, activity
 
     const conditions = [];
     if (actorId) conditions.push(`or(created_by_actor_id.eq.${actorId},last_updated_by_actor_id.eq.${actorId})`);
-    if (search) {
-        conditions.push(`or(product_name.ilike.%${search}%,customer_name.ilike.%${search}%,customer_gstin.ilike.%${search}%)`);
-    }
     const dateCondition = dateActivityCondition(dates, activityIds, "last_activity_at");
     if (dateCondition) conditions.push(dateCondition);
 
+    for (const word of String(search || "").replace(/\+91[\s-]*/g, "").split(/\s+/).filter(Boolean).slice(0, 6)) {
+        query = query.ilike("sales_search", `%${word}%`);
+    }
     return applyMonitorConditions(query, conditions);
 }
 
@@ -598,3 +601,22 @@ export async function listMonitorOrders(req, res) {
         return fail(res, 500, "Couldn't load Sales monitor orders.");
     }
 }
+
+export async function deleteMonitorEnquiry(req, res) {
+    try {
+        const scope = monitorScope(req, res);
+        if (!scope) return;
+        const { id } = req.params;
+        if (!isUuid(id)) return fail(res, 404, "Enquiry not found.");
+        const { data, error } = await db.rpc("delete_sales_enquiry", { p_id: id, p_company: scope.companyId, p_by: scope.actorId });
+        if (error) throw error;
+        if (!data) return fail(res, 404, "Enquiry not found.");
+        forgetThread(id);
+        await syncThreadViews({ enquiryId: id, userIds: [scope.actorId] });
+        await bumpVer(`sm:${scope.companyId}`, null);
+        res.json({ success: true });
+    } catch (e) {
+        console.error("[sales monitor lists] delete failed:", e?.message || e);
+        fail(res, 500, "Couldn't delete the enquiry.");
+    }
+}   

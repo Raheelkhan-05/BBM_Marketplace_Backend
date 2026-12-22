@@ -156,7 +156,7 @@ export async function getFeed(req, res) {
         const ver = await getVer(`sm:${ctx.companyId}`);
         const key = `smf2:${ctx.companyId}:${ver}:${hashKey([actorId, module, idleOnly, search, r.fromTs, r.toTs, limit, before, beforeId, after])}`;
         const body = await cached(key, 30, async () => {
-            let q = supabaseAdmin.from("sales_activity").select("*").eq("company_id", ctx.companyId);
+            let q = supabaseAdmin.from("sales_activity").select("*").eq("hidden", false).eq("company_id", ctx.companyId);
             if (actorId) q = q.eq("actor_id", actorId);
             if (module) q = q.eq("module", module);
             if (idleOnly) q = q.eq("idle_flag", true);
