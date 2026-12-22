@@ -44,25 +44,47 @@ export async function listEnquiries(req, res) {
     try {
         res.set("Cache-Control", "no-store");
         const scope = req.query.scope === "mine" ? "mine" : "all";
-        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 12, 1), 30);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 12, 1), 100);
         const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
         const q = safeSearch(req.query.q);
 
-        let query = supabase.from("rfq_enquiries").select("*", { count: "exact" });
+        // marketplace: every search word must match the product, specification, city or state
+        const words = q.split(/\s+/).filter(Boolean).slice(0, 6);
+        const marketplace = (select, opts) => {
+            let m = supabase.from("rfq_enquiries").select(select, opts)
+                .eq("status", "approved").eq("visibility", "public").neq("buyer_id", req.user.id);
+            for (const w of words) m = m.or(`product_name.ilike.%${w}%,specifications.ilike.%${w}%,delivery_city.ilike.%${w}%,delivery_state.ilike.%${w}%`);
+            return m;
+        };
+
+        // ?quoted=yes|no and ?counts=1 need the ids this seller has a live quote on
+        const quoted = ["yes", "no"].includes(req.query.quoted) ? req.query.quoted : "";
+        const wantCounts = scope === "all" && req.query.counts === "1";
+        let mineIds = [];
+        if (scope === "all" && (quoted || wantCounts)) {
+            const { data: qs, error: qErr } = await supabase.from("rfq_quotes").select("enquiry_id")
+                .in("seller_id", sellerIdsOf(req)).eq("status", "active")
+                .or(`valid_until.is.null,valid_until.gt.${new Date().toISOString()}`)
+                .order("updated_at", { ascending: false }).limit(500);
+            if (qErr) throw qErr;
+            mineIds = [...new Set((qs || []).map((x) => x.enquiry_id))];
+        }
+        const NONE = ["00000000-0000-0000-0000-000000000000"];
+
+        let query;
         if (scope === "mine") {
-            query = query
+            query = supabase.from("rfq_enquiries").select("*", { count: "exact" })
                 .eq("buyer_id", req.user.id)
                 .or(NOT_SALES)
                 .order("created_at", { ascending: false });
             if (RFQ_STATUSES.includes(req.query.status)) query = query.eq("status", req.query.status);
+            if (q) query = query.ilike("product_name", `%${q}%`);
         } else {
-            query = query
-                .eq("status", "approved")
-                .eq("visibility", "public")
-                .neq("buyer_id", req.user.id)
-                .order("published_at", { ascending: false });
+            query = marketplace("*", { count: "exact" });
+            if (quoted === "yes") query = query.in("id", mineIds.length ? mineIds : NONE);
+            if (quoted === "no" && mineIds.length) query = query.not("id", "in", `(${mineIds.join(",")})`);
+            query = query.order("published_at", { ascending: false }).order("id", { ascending: true });
         }
-        if (q) query = query.ilike("product_name", `%${q}%`);
 
         const { data, count, error } = await query.range(offset, offset + limit - 1);
         if (error) throw error;
@@ -84,6 +106,16 @@ export async function listEnquiries(req, res) {
 
         const body = { success: true, items, total: count ?? items.length, hasMore: offset + items.length < (count ?? 0) };
         if (quotesError) body.quotesError = quotesError; // visible in DevTools instead of silently empty
+
+        if (wantCounts && offset === 0) {
+            const head = { count: "exact", head: true };
+            const [all, mine] = await Promise.all([
+                marketplace("id", head),
+                marketplace("id", head).in("id", mineIds.length ? mineIds : NONE),
+            ]);
+            if (all.error || mine.error) throw all.error || mine.error;
+            body.counts = { all: all.count || 0, quoted: mine.count || 0, open: (all.count || 0) - (mine.count || 0) };
+        }
 
         res.json(body);
     } catch (error) {
