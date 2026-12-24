@@ -39,6 +39,10 @@ const REF_RE = /^BBM[0-9A-F]{17}$/;
 export const isValidRef = (s) => typeof s === "string" && REF_RE.test(s);
 
 const LIVE = ["created", "initiated", "pending"];
+// JioPay can report a failure only in the description, while txnStatus stays "REQ" and the code "R1000".
+// Used for what the buyer SEES (and to avoid resuming a dead session). It never changes money state.
+const FAILED_MESSAGE_RE = /\btransaction\s+(?:is\s+|has\s+been\s+|was\s+)?(?:failed|cancell?ed|rejected|declined)\b/i;
+const bankSaysFailed = (message) => FAILED_MESSAGE_RE.test(String(message || ""));
 const inr = (paise) => `₹${((Number(paise) || 0) / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
 
 // Paid at least what we asked: treat the extra as gateway charges. Less stays a mismatch.
@@ -100,7 +104,7 @@ async function findResumableAttempt({ purpose, userId, targetId, expectedPaise =
 
     const targetCol = purpose === "order" ? "order_id" : "order_group_id";
     let query = supabase.from("payment_attempts")
-        .select("id, merchant_txn_no, amount_paise, tran_ctx, redirect_uri, expires_at")
+        .select("id, merchant_txn_no, amount_paise, tran_ctx, redirect_uri, expires_at, gateway_message")
         .eq("purpose", purpose)
         .eq(targetCol, targetId)
         .eq("user_id", userId)
@@ -115,7 +119,7 @@ async function findResumableAttempt({ purpose, userId, targetId, expectedPaise =
         console.error("[payments] resumable attempt lookup failed:", error.message);
         return null;
     }
-    if (!a) return null;
+    if (!a || bankSaysFailed(a.gateway_message)) return null;
     if (!alreadyVerifiedUnpaid && !(await targetStillUnpaid(purpose, targetId))) return null;
 
     try {
@@ -540,7 +544,6 @@ export async function logReturnEvent(ref, payload) {
 }
 
 /* ============================================================== reconciler */
-
 export async function reconcileAttempt({ id, ref, amountPaise, status, expiresAt, buyerReturned = false }) {
     let s;
     try {
@@ -560,9 +563,9 @@ export async function reconcileAttempt({ id, ref, amountPaise, status, expiresAt
         outcome = "pending";
     }
 
-    // Only an explicit rejection (REJ) counts as final before expiry, unless the buyer has already
-    // come back from the gateway (then a verified "failed" is final). Anything else stays provisional.
-    const explicitReject = s.txnStatus === "REJ";
+    // A verified REJ is final, even when the response code still looks "pending" (R1000).
+    const explicitReject = s.hashValid && s.txnStatus === "REJ";
+    if (explicitReject && outcome === "pending") outcome = "failed";
     if (outcome === "failed" && !expired && status !== "expired" && !explicitReject && !buyerReturned) {
         outcome = "pending";
     }
@@ -643,7 +646,7 @@ export async function reconcileTick() {
 const STATUS_CHECK_MIN_GAP_MS = 1500;
 
 export async function getAttemptStatusForUser(ref, userId, { returned = false } = {}) {
-    const cols = "id, merchant_txn_no, purpose, order_id, order_group_id, seller_id, amount_paise, status, apply_outcome, last_status_check_at, expires_at, created_at";
+    const cols = "id, merchant_txn_no, purpose, order_id, order_group_id, seller_id, amount_paise, status, apply_outcome, gateway_message, last_status_check_at, expires_at, created_at";
     const load = () => supabase.from("payment_attempts").select(cols).eq("merchant_txn_no", ref).eq("user_id", userId).maybeSingle();
 
     let { data: a } = await load();
@@ -679,14 +682,15 @@ export async function getAttemptStatusForUser(ref, userId, { returned = false } 
     else if (a.status === "needs_review") status = "review";
     else if (a.status === "failed") status = "failed";
     else if (a.status === "expired") status = "expired";
-    else status = "pending";
+    else status = bankSaysFailed(a.gateway_message) ? "failed" : "pending";
 
     return {
         ref: a.merchant_txn_no,
         purpose: a.purpose,
         amount: Number(a.amount_paise) / 100,
         status,
-        final: ["success", "failed", "needs_review", "expired"].includes(a.status),
+        // "failed" stops the page polling; the server keeps reconciling while the row is still open.
+        final: status === "failed" || ["success", "needs_review", "expired"].includes(a.status),
         orderId: a.order_id,
         orderNumber,
         groupId: a.order_group_id,
