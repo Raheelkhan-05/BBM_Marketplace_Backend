@@ -195,6 +195,28 @@ async function lookupBrand(name) {
 }
 
 
+// Does anyone sell this brand publicly? Listings that expired in the last two weeks still count: a brand
+// that is waiting for its listings to be renewed must not drop out of Google.
+const RENEWAL_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
+
+async function brandHasListings(name) {
+    const { data, error } = await supabaseAdmin
+        .from("seller_product_submissions")
+        .select("id, product:hs_generic_product_brands!inner(id)")
+        .ilike("product.brand_name", name.replace(/[\\%_]/g, "\\$&"))
+        .eq("product.review_status", "approved")
+        .is("product.deleted_at", null)
+        .eq("review_status", "approved")
+        .eq("visibility_mode", "public")
+        .is("deleted_at", null)
+        .or(`expires_at.is.null,expires_at.gte.${new Date(Date.now() - RENEWAL_GRACE_MS).toISOString()}`)
+        .limit(1);
+
+    if (error) throw error;
+    return data.length > 0;
+}
+
+
 async function lookupSeller(slug) {
     const { data } = await supabaseAdmin
         .from("seller_profiles")
@@ -289,6 +311,9 @@ export async function buildDefault(slug) {
             desc = `Buy ${b.name} products wholesale on BBM. Compare verified sellers, MOQs and delivery times.`;
 
             image = b.image || image;
+
+            // An empty brand page is of no use in Google.
+            if (!(await brandHasListings(b.name))) robots = "noindex, follow";
         } else {
             title = "Brand not found | BBM";
             desc = "This brand is not available on BBM.";
