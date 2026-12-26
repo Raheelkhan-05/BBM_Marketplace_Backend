@@ -6,7 +6,7 @@ import { supabaseAdmin } from "../config/supabase.js";
 import { requireSeoAdmin } from "../middleware/seoAuth.middleware.js";
 import { seoRequestLogger } from "../middleware/seoRequestLogger.middleware.js";
 import {
-    SITE, normalizeSlug, getSeo, listSeo, upsertSeo, getSsrMeta,
+    SITE, normalizeSlug, getSeo, listSeo, upsertSeo, getSsrPage,
     getSitemap, requestIndexing, logChange, FIELDS,
 } from "../services/seo.service.js";
 
@@ -44,7 +44,7 @@ router.get("/all", wrap(async (req, res) => {
 router.get("/ssr-meta", wrap(async (req, res) => {
     if (!req.query.path) return res.status(400).json({ success: false, message: "path is required" });
     res.set("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
-    res.json(await getSsrMeta(normalizeSlug(req.query.path)));
+    res.json(await getSsrPage(normalizeSlug(req.query.path)));
 }));
 
 // /sitemap = your existing path (Vercel rewrite target); /sitemap.xml = same thing

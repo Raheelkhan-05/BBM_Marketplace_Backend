@@ -86,6 +86,14 @@ export function brandLabel(brand) {
     return b ? tidyCase(b === b.toUpperCase() && !ACRONYMS.has(b) ? b[0] + b.slice(1).toLowerCase() : b) : "";
 }
 
+// The product's full name for headings: "CFL Ball Bearing 6000 2RS".
+export function productLabel(product) {
+    const name = tidy(String(product.name || ""));
+    const brand = brandLabel(product.brand_name);
+    const key = (v) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
+    return brand && !key(name).includes(key(brand)) ? `${brand} ${name}` : name;
+}
+
 /* ───────────── vehicle bearings: "Cfl <type> <part no> - <vehicle> OEM NO.: <n>" ───────────── */
 
 const REF_START = /[\s,(-]*\b(?:OEM|OE|OENO|REF|TXNO|TX|DX|TC|LIPE|FAG|SACH|P)\b\.?\s*(?:PART|P\.?|REF\.?|ID)?\s*(?:NO|:)/i;

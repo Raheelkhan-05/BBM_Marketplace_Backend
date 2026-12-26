@@ -2,6 +2,7 @@
 // src/services/seo.service.js
 import { supabaseAdmin } from "../config/supabase.js";
 import { buildProductSeo } from "./productSeo.js";
+import { getProductPage } from "./productPage.service.js";
 import { isUuid, productKeyFromPath, productPath } from "../utils/productPath.js";
 
 export const SITE = (process.env.SITE_URL || "https://www.bbm.business").replace(/\/$/, "");
@@ -595,6 +596,24 @@ export async function getSsrMeta(slug) {
         ],
         source: s.source,
     };
+}
+
+
+// Title and tags plus, for product pages, the readable page itself ({ body, jsonLd }).
+// The content is a bonus: if it cannot be loaded, the crawler still gets the right title and tags.
+export async function getSsrPage(slug) {
+    const meta = await getSsrMeta(slug);
+    const productKey = productKeyFromPath(slug);
+    if (!productKey) return meta;
+
+    try {
+        const description = meta.meta.find((m) => m.name === "description")?.content;
+        const page = await getProductPage(productKey, { site: SITE, description });
+        return page ? { ...meta, ...page } : meta;
+    } catch (e) {
+        console.error("[seo] product page content failed:", e?.message);
+        return meta;
+    }
 }
 
 
