@@ -1,6 +1,7 @@
 
 // src/services/seo.service.js
 import { supabaseAdmin } from "../config/supabase.js";
+import { buildProductSeo } from "./productSeo.js";
 
 export const SITE = (process.env.SITE_URL || "https://www.bbm.business").replace(/\/$/, "");
 
@@ -200,7 +201,54 @@ async function lookupSeller(slug) {
 }
 
 
+// /brand-item/:idOrSlug/sellers is the product page.
+const PRODUCT_PATH = /^\/brand-item\/([^/]+)\/sellers$/;
+const UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+// Returns null when there is no such product. Throws on a database error, so that a short outage is
+// never reported to Google as "product not found".
+async function lookupProduct(idOrSlug) {
+    const { data: product, error } = await supabaseAdmin
+        .from("hs_generic_product_brands")
+        .select("id, slug, name, brand_name, image, unit, pack_size")
+        .eq(UUID_RE.test(idOrSlug) ? "id" : "slug", idOrSlug)
+        .eq("review_status", "approved")
+        .is("deleted_at", null)
+        .limit(1)
+        .maybeSingle();
+
+    if (error) throw error;
+    if (!product) return null;
+
+    // Expired listings count too: a listing that is waiting to be renewed must not drop the page
+    // out of Google. Restricted listings do not count, because visitors cannot see them.
+    const { data: listings, error: listingError } = await supabaseAdmin
+        .from("seller_product_submissions")
+        .select("dispatch_district, dispatch_state")
+        .eq("generic_product_brand_id", product.id)
+        .eq("review_status", "approved")
+        .eq("visibility_mode", "public")
+        .is("deleted_at", null)
+        .limit(100);
+
+    if (listingError) throw listingError;
+
+    const places = new Set(
+        listings.map((l) => [l.dispatch_district, l.dispatch_state].filter(Boolean).join(", "))
+    );
+
+    return {
+        ...product,
+        hasPublicListing: listings.length > 0,
+        place: places.size === 1 ? [...places][0] || null : null,
+    };
+}
+
+
 export async function buildDefault(slug) {
+    const productKey = PRODUCT_PATH.exec(slug)?.[1];
+    if (productKey) return buildProductDefault(slug, productKey);
+
     const type = pageType(slug);
 
     let image = process.env.SEO_DEFAULT_OG_IMAGE || null;
@@ -264,6 +312,25 @@ export async function buildDefault(slug) {
         og_image: image,
         canonical_url: absoluteUrl(slug),
         robots,
+    };
+}
+
+
+async function buildProductDefault(slug, idOrSlug) {
+    const p = await lookupProduct(idOrSlug);
+    const { title, description } = p
+        ? buildProductSeo(p, p.place)
+        : { title: "Product not found | BBM", description: "This product is not available on BBM." };
+
+    return {
+        meta_title: title,
+        meta_description: description,
+        og_title: title,
+        og_description: description,
+        og_image: p?.image || process.env.SEO_DEFAULT_OG_IMAGE || null,
+        // Links that use the product id point Google to the readable address.
+        canonical_url: absoluteUrl(p?.slug ? `/brand-item/${p.slug}/sellers` : slug),
+        robots: p?.hasPublicListing ? "index, follow" : "noindex, follow",
     };
 }
 
