@@ -76,6 +76,40 @@ export function pageType(slug) {
     return "static";
 }
 
+// Company and policy pages. The frontend prerenders each of these
+// (frontend/src/data/publicPages.js); keep the two lists in step.
+const COMPANY_PAGES = {
+    "/services": [
+        "Our Services | BBM",
+        "B2B strategic sourcing, brand marketing, export/import management, distribution and private label services from Brand Brigade Marketing Private Limited.",
+    ],
+
+    "/pricing": [
+        "Pricing & Fees | BBM",
+        "Marketplace marketing and promotion fees, wallet, payout and service-fee terms for the BBM B2B marketplace and business services.",
+    ],
+
+    "/contact": [
+        "Contact Us | BBM",
+        "Contact Brand Brigade Marketing Private Limited: registered office address, email and phone.",
+    ],
+
+    "/terms": [
+        "Terms & Conditions | BBM",
+        "Terms and Conditions (B2B Marketplace Participant Agreement) for the BBM platform operated by Brand Brigade Marketing Private Limited.",
+    ],
+
+    "/privacy-policy": [
+        "Privacy Policy | BBM",
+        "How Brand Brigade Marketing Private Limited collects, uses, shares and protects personal data on the BBM platform.",
+    ],
+
+    "/refund-policy": [
+        "Refund & Cancellation Policy | BBM",
+        "Cancellation, return and refund rules for orders placed on the BBM B2B marketplace, including advance payments and disputes.",
+    ],
+};
+
 // Mirrors public/robots.txt: only these are meant to be indexed.
 const PUBLIC_PATTERNS = [
     /^\/$/,
@@ -88,6 +122,7 @@ const PUBLIC_PATTERNS = [
 ];
 
 export const isPublicPage = (slug) =>
+    Object.hasOwn(COMPANY_PAGES, slug) ||
     PUBLIC_PATTERNS.some((r) => r.test(slug));
 
 
@@ -103,6 +138,8 @@ function clip(s, n) {
 }
 
 const STATIC_DEFAULTS = {
+    ...COMPANY_PAGES,
+
     "/": [
         "BBM – Wholesale Marketplace for Verified Sellers",
         "Compare wholesale prices, MOQs and delivery from verified sellers across India. Buy or sell on BBM.",
@@ -565,6 +602,7 @@ async function buildPaths() {
             "/sellers",
             "/sell/details",
             "/buy",
+            ...Object.keys(COMPANY_PAGES),
         ],
         brands: [],
         sellers: [],
