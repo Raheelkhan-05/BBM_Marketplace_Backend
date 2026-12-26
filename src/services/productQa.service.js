@@ -144,7 +144,7 @@ async function whatsapp({ q, side, kind, resolved, product, brand, from, preview
 
 const clip = (s, n = 140) => { const t = String(s || "").replace(/\s+/g, " ").trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const sellerLink = (q) => `/sell/questions?open=${q.id}`;
-const buyerLink = (q) => `/brand-item/${q.brand_item_id}/sellers?qa=${q.submission_id}&question=${q.id}`;
+const buyerLink = (q) => `/${q.brand_item_id}?qa=${q.submission_id}&question=${q.id}`;
 const productOf = (listing) => listing?.product_name || "a product";
 const ping = (ids, q) => [...new Set(ids.filter(Boolean).map(String))].forEach((id) => emitToUser(id, "productQa:changed", { submissionId: q.submission_id, questionId: q.id }));
 

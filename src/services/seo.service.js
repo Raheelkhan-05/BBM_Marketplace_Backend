@@ -2,6 +2,7 @@
 // src/services/seo.service.js
 import { supabaseAdmin } from "../config/supabase.js";
 import { buildProductSeo } from "./productSeo.js";
+import { isUuid, productKeyFromPath, productPath } from "../utils/productPath.js";
 
 export const SITE = (process.env.SITE_URL || "https://www.bbm.business").replace(/\/$/, "");
 
@@ -53,6 +54,9 @@ export function normalizeSlug(input) {
     if (/^\/sellers\/[^/]+$/i.test(s)) {
         s = s.replace(/^\/sellers\//i, "/seller/");
     }
+
+    // The product page used to be /brand-item/<slug>/sellers.
+    s = s.replace(/^\/brand-item\/([^/]+)\/sellers$/i, "/$1");
 
     // Brand slugs are case-insensitive.
     if (/^\/brand\/[^/]+$/i.test(s)) {
@@ -201,9 +205,21 @@ async function lookupSeller(slug) {
 }
 
 
-// /brand-item/:idOrSlug/sellers is the product page.
-const PRODUCT_PATH = /^\/brand-item\/([^/]+)\/sellers$/;
-const UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+// Product pages are let into Google in daily batches (seoIndex.service.js, admin page /indexing).
+// The tables come from sql/seo_product_index.sql; until that has run, no product is released.
+export const isMissingTable = (e) => e?.code === "PGRST205" || e?.code === "42P01";
+
+async function isReleased(productId) {
+    const { data, error } = await supabaseAdmin
+        .from("seo_product_index")
+        .select("status")
+        .eq("product_id", productId)
+        .maybeSingle();
+
+    if (error && !isMissingTable(error)) throw error;
+    return data?.status === "released";
+}
+
 
 // Returns null when there is no such product. Throws on a database error, so that a short outage is
 // never reported to Google as "product not found".
@@ -211,7 +227,7 @@ async function lookupProduct(idOrSlug) {
     const { data: product, error } = await supabaseAdmin
         .from("hs_generic_product_brands")
         .select("id, slug, name, brand_name, image, unit, pack_size")
-        .eq(UUID_RE.test(idOrSlug) ? "id" : "slug", idOrSlug)
+        .eq(isUuid(idOrSlug) ? "id" : "slug", idOrSlug)
         .eq("review_status", "approved")
         .is("deleted_at", null)
         .limit(1)
@@ -222,14 +238,17 @@ async function lookupProduct(idOrSlug) {
 
     // Expired listings count too: a listing that is waiting to be renewed must not drop the page
     // out of Google. Restricted listings do not count, because visitors cannot see them.
-    const { data: listings, error: listingError } = await supabaseAdmin
-        .from("seller_product_submissions")
-        .select("dispatch_district, dispatch_state")
-        .eq("generic_product_brand_id", product.id)
-        .eq("review_status", "approved")
-        .eq("visibility_mode", "public")
-        .is("deleted_at", null)
-        .limit(100);
+    const [{ data: listings, error: listingError }, released] = await Promise.all([
+        supabaseAdmin
+            .from("seller_product_submissions")
+            .select("dispatch_district, dispatch_state")
+            .eq("generic_product_brand_id", product.id)
+            .eq("review_status", "approved")
+            .eq("visibility_mode", "public")
+            .is("deleted_at", null)
+            .limit(100),
+        isReleased(product.id),
+    ]);
 
     if (listingError) throw listingError;
 
@@ -239,14 +258,14 @@ async function lookupProduct(idOrSlug) {
 
     return {
         ...product,
-        hasPublicListing: listings.length > 0,
+        indexable: released && listings.length > 0,
         place: places.size === 1 ? [...places][0] || null : null,
     };
 }
 
 
 export async function buildDefault(slug) {
-    const productKey = PRODUCT_PATH.exec(slug)?.[1];
+    const productKey = productKeyFromPath(slug);
     if (productKey) return buildProductDefault(slug, productKey);
 
     const type = pageType(slug);
@@ -320,7 +339,7 @@ async function buildProductDefault(slug, idOrSlug) {
     const p = await lookupProduct(idOrSlug);
     const { title, description } = p
         ? buildProductSeo(p, p.place)
-        : { title: "Product not found | BBM", description: "This product is not available on BBM." };
+        : { title: "Page not found | BBM", description: "This page is not available on BBM." };
 
     return {
         meta_title: title,
@@ -329,8 +348,8 @@ async function buildProductDefault(slug, idOrSlug) {
         og_description: description,
         og_image: p?.image || process.env.SEO_DEFAULT_OG_IMAGE || null,
         // Links that use the product id point Google to the readable address.
-        canonical_url: absoluteUrl(p?.slug ? `/brand-item/${p.slug}/sellers` : slug),
-        robots: p?.hasPublicListing ? "index, follow" : "noindex, follow",
+        canonical_url: p ? SITE + productPath(p) : absoluteUrl(slug),
+        robots: p?.indexable ? "index, follow" : "noindex, follow",
     };
 }
 
@@ -416,10 +435,14 @@ export async function getSeo(slug) {
     if (error) throw error;
 
     if (data) {
+        // A saved product row may change the wording, never whether the product is released.
+        const live = productKeyFromPath(slug) ? await buildDefault(slug) : null;
+
         return {
             slug,
             page_type: data.page_type,
             ...pick(data),
+            ...(live && { robots: live.robots, canonical_url: live.canonical_url }),
             source: "database",
             updated_at: data.updated_at,
         };
@@ -582,9 +605,6 @@ const MAX_PAGES = 400;
 const MAX_URLS = 50000;
 const TTL_MS = 60 * 60 * 1000;
 
-const INCLUDE_PRODUCTS =
-    process.env.SITEMAP_INCLUDE_PRODUCTS === "1";
-
 
 const esc = (s) =>
     String(s)
@@ -625,6 +645,54 @@ async function collect(rpcName, args, pickFn) {
 }
 
 
+// Reads every row of a query. PostgREST returns at most 1000 at a time.
+export async function fetchAll(makeQuery) {
+    const out = [];
+
+    for (let from = 0; ; from += 1000) {
+        const { data, error } = await makeQuery().range(from, from + 999);
+
+        if (error) throw error;
+
+        out.push(...data);
+
+        if (data.length < 1000) return out;
+    }
+}
+
+
+// Released products that visitors can still see: exactly the product pages marked "index".
+async function releasedProductPaths() {
+    try {
+        const [rows, listings] = await Promise.all([
+            fetchAll(() => supabaseAdmin
+                .from("seo_product_index")
+                .select("product_id, product:hs_generic_product_brands!inner(id, slug, review_status, deleted_at)")
+                .eq("status", "released")
+                .order("released_at")
+                .order("product_id")),
+            fetchAll(() => supabaseAdmin
+                .from("seller_product_submissions")
+                .select("id, generic_product_brand_id")
+                .eq("review_status", "approved")
+                .eq("visibility_mode", "public")
+                .is("deleted_at", null)
+                .order("id")),
+        ]);
+        const visible = new Set(listings.map((l) => l.generic_product_brand_id));
+
+        return rows
+            .map((r) => r.product)
+            .filter((p) => p.review_status === "approved" && !p.deleted_at && visible.has(p.id))
+            .map(productPath);
+
+    } catch (e) {
+        if (isMissingTable(e)) return [];
+        throw e;
+    }
+}
+
+
 async function buildPaths() {
     const [brands, sellers, products] = await Promise.all([
         collect(
@@ -643,23 +711,7 @@ async function buildPaths() {
             (d) => d?.sellers
         ),
 
-        INCLUDE_PRODUCTS
-            ? collect(
-                "catalog_browse_feed",
-                {
-                    p_category_id: null,
-                    p_q: "",
-                    p_sort: "relevance",
-                    p_seller_id: null,
-                    p_buyer_id: null,
-                    p_followed_only: false,
-                    p_shop_slug: null,
-                    p_dest_pincode: null,
-                    p_dest_state: null,
-                },
-                (d) => d?.items
-            )
-            : Promise.resolve([]),
+        releasedProductPaths(),
     ]);
 
     const groups = {
@@ -673,7 +725,7 @@ async function buildPaths() {
         ],
         brands: [],
         sellers: [],
-        products: [],
+        products,
     };
 
     // Brand detail URLs: /brand/:slug
@@ -708,21 +760,6 @@ async function buildPaths() {
 
         groups.sellers.push(
             `/seller/${encodeURIComponent(slug)}`
-        );
-    }
-
-    // Product URLs remain unchanged.
-    const seenItems = new Set();
-
-    for (const it of products) {
-        if (it.lowest_price == null || seenItems.has(it.id)) {
-            continue;
-        }
-
-        seenItems.add(it.id);
-
-        groups.products.push(
-            `/brand-item/${encodeURIComponent(it.slug || it.id)}/sellers`
         );
     }
 
@@ -772,7 +809,8 @@ export async function getSitemap({ force = false } = {}) {
 
             for (const [kind, list] of Object.entries(groups)) {
                 const kept = list.filter((p) => {
-                    const drop = noindex.has(normalizeSlug(p));
+                    // Products follow their release state, not a saved robots value.
+                    const drop = kind !== "products" && noindex.has(normalizeSlug(p));
 
                     if (drop) excluded++;
 

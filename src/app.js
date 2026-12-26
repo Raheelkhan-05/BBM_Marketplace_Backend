@@ -59,6 +59,7 @@ import adsRoutes from "./routes/ads.routes.js";
 import tasksRoutes from "./routes/tasks.routes.js";
 import productQaRoutes from "./routes/productQa.routes.js";
 import adminWhatsappRoutes from "./routes/adminWhatsapp.routes.js";
+import adminSeoIndexRoutes from "./routes/adminSeoIndex.routes.js";
 
 export function createApp() {
   const app = express();
@@ -155,6 +156,7 @@ export function createApp() {
   app.use("/api/admin/finance", adminFinanceRoutes);
   app.use("/api/admin/payments", adminPaymentsRoutes);
   app.use("/api/admin/whatsapp", adminWhatsappRoutes)
+  app.use("/api/admin/seo-index", adminSeoIndexRoutes);
   app.use("/api/admin", adminRoutes);
   app.use("/api/notifications", notificationRoutes);
   app.use("/api/shop", shopRoutes);
