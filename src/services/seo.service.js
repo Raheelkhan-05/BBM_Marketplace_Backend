@@ -3,6 +3,7 @@
 import { supabaseAdmin } from "../config/supabase.js";
 import { buildProductSeo } from "./productSeo.js";
 import { getProductPage } from "./productPage.service.js";
+import { getListPage, isListPage } from "./listPage.service.js";
 import { isUuid, productKeyFromPath, productPath } from "../utils/productPath.js";
 
 export const SITE = (process.env.SITE_URL || "https://www.bbm.business").replace(/\/$/, "");
@@ -599,20 +600,65 @@ export async function getSsrMeta(slug) {
 }
 
 
-// Title and tags plus, for product pages, the readable page itself ({ body, jsonLd }).
-// The content is a bonus: if it cannot be loaded, the crawler still gets the right title and tags.
-export async function getSsrPage(slug) {
-    const meta = await getSsrMeta(slug);
-    const productKey = productKeyFromPath(slug);
-    if (!productKey) return meta;
+// Product families (?group=) are parts of a brand, shop or home page, so they stay out of Google like
+// they do in the app, but crawlers may read them and follow their product links.
+function groupMeta(meta, name) {
+    const title = clip(`${name} | BBM`, 60);
+    return {
+        ...meta,
+        title,
+        meta: meta.meta.map((m) =>
+            m.name === "robots" ? { ...m, content: "noindex, follow" }
+                : m.property === "og:title" ? { ...m, content: title }
+                    : m),
+    };
+}
 
+async function ssrContent(slug, group, description) {
+    const productKey = productKeyFromPath(slug);
+    if (productKey) return getProductPage(productKey, { site: SITE, description });
+    if (!isListPage(slug)) return null;
+
+    let entity = null;
+    const key = slug.split("/")[2];
+    if (pageType(slug) === "brand") {
+        entity = await lookupBrand(key);
+        if (!entity) return null;
+    } else if (pageType(slug) === "seller") {
+        const s = await lookupSeller(key);
+        if (s?.status !== "approved" || !s.display_name) return null;
+        entity = { name: s.display_name, place: [s.city, s.state].filter(Boolean).join(", ") };
+    }
+    return getListPage({ slug, group, entity, site: SITE, description });
+}
+
+// The crawler waits for the page text at most this long. A slower load still finishes and is kept for
+// the next visit. middleware.js gives up a little later.
+const CONTENT_WAIT_MS = 6000;
+
+// Title and tags plus the readable page itself ({ body, jsonLd }) for products, home, brands and shops.
+// The content is a bonus: if it cannot be loaded, the crawler still gets the right title and tags.
+export async function getSsrPage(slug, group) {
+    const groupId = isUuid(String(group || "")) ? String(group) : null;
+    const meta = await getSsrMeta(slug);
+
+    let timer;
     try {
         const description = meta.meta.find((m) => m.name === "description")?.content;
-        const page = await getProductPage(productKey, { site: SITE, description });
-        return page ? { ...meta, ...page } : meta;
+        const content = await Promise.race([
+            ssrContent(slug, groupId, description),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error("took too long")), CONTENT_WAIT_MS);
+            }),
+        ]);
+        if (!content) return meta;
+        const { groupName, ...page } = content;
+        return { ...(groupName ? groupMeta(meta, groupName) : meta), ...page };
     } catch (e) {
-        console.error("[seo] product page content failed:", e?.message);
+        console.error(`[seo] page content failed for ${slug}:`, e?.message);
         return meta;
+    } finally {
+        clearTimeout(timer);
     }
 }
 

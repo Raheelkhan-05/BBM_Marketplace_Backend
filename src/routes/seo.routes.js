@@ -44,7 +44,7 @@ router.get("/all", wrap(async (req, res) => {
 router.get("/ssr-meta", wrap(async (req, res) => {
     if (!req.query.path) return res.status(400).json({ success: false, message: "path is required" });
     res.set("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
-    res.json(await getSsrPage(normalizeSlug(req.query.path)));
+    res.json(await getSsrPage(normalizeSlug(req.query.path), req.query.group));
 }));
 
 // /sitemap = your existing path (Vercel rewrite target); /sitemap.xml = same thing
