@@ -1,11 +1,12 @@
 // controllers/scheduler.controller.js
-// GET /api/scheduler: every task and enquiry reminder in one list. Upcoming first (soonest on top), then the past ones (latest on top).
-// Everyone sees the reminders they are part of. Admins see the reminders of the whole company.
-// Runs after taskContext (req.tctx). Reminders are changed through the task / enquiry reminder routes, not here.
-//   ?state=upcoming|past &kind=task|enquiry &person=<userId> &from=&to= (YYYY-MM-DD, IST) &q= &limit= &offset=
+// GET /api/scheduler: task deadlines plus task and enquiry reminders in one list.
+// Overdue deadlines first (oldest on top), then upcoming (soonest on top), then the past reminders (latest on top).
+// Everyone sees the tasks they are on and the reminders they are part of. Admins see those of the whole company.
+// Runs after taskContext (req.tctx). Nothing is changed here: the task and reminder routes do that.
+//   ?state=overdue|upcoming|past &kind=task|enquiry (reminders) |deadline &person=<userId> &from=&to= (YYYY-MM-DD, IST) &q= &limit= &offset=
 import { supabaseAdmin as db } from "../config/supabase.js";
 import { isUuid } from "../services/rfqValidation.js";
-import { isDate } from "../services/tasks.service.js";
+import { isDate, todayIST } from "../services/tasks.service.js";
 import { memberCan } from "../middleware/rolePermissions.js";
 
 const STEP = 1000, CAP = 5000, CHUNK = 150;
@@ -84,12 +85,48 @@ async function load(kind, c, range) {
         const p = byId.get(r[K.parent]);
         const by = String(r.created_by);
         return {
-            id: r.id, kind, parentId: r[K.parent], ...p, remindAt: r.remind_at, note: r.note || "",
+            id: r.id, type: "reminder", kind, parentId: r[K.parent], ...p, remindAt: r.remind_at, note: r.note || "",
             byId: by, byName: nameOf.get(by) || r.created_by_name || "Teammate",
             userIds: r.ids, names: r.ids.map((u) => nameOf.get(u) || "Teammate"),
             state: !p.closed && new Date(r.remind_at).getTime() > now ? "upcoming" : "past",
         };
     });
+}
+
+// The date every unfinished task has to be looked at: the due date, or the next review date of a repeating task.
+// Completed tasks have no deadline left. A submitted task is waiting for its owner, so it is never overdue (same rule as the Tasks page).
+const DEADLINES = [
+    { col: "due_date", states: ["open", "submitted"], freq: (q) => q.eq("frequency", "one_time") },
+    { col: "next_review_at", states: ["open"], freq: (q) => q.neq("frequency", "one_time"), review: true },
+];
+
+async function loadDeadlines(c, { from, to }) {
+    const today = todayIST();
+    const nameOf = new Map(c.people.map((p) => [p.userId, p.name]));
+    const cols = "id, title, state, priority, frequency, due_date, next_review_at, created_by, created_by_name, assigned_to, assigned_to_name";
+    const lists = await Promise.all(DEADLINES.map(async ({ col, states, freq, review = false }) => {
+        const rows = await allPages(() => {
+            let q = freq(db.from("tasks").select(c.isAdmin ? cols : `${cols}, task_participants!inner(user_id)`)
+                .eq("company_id", c.companyId).in("state", states)).not(col, "is", null);
+            if (!c.isAdmin) q = q.eq("task_participants.user_id", c.actorId);
+            if (from) q = q.gte(col, from);
+            if (to) q = q.lte(col, to);
+            return q.order(col).order("id");
+        });
+        return rows.map((t) => {
+            const by = String(t.created_by), assignee = String(t.assigned_to), date = t[col], submitted = t.state === "submitted";
+            // a review is also the owner's job, so it is on both people's schedule
+            const ids = [...new Set(review ? [assignee, by] : [assignee])];
+            const name = (u) => nameOf.get(u) || (u === assignee ? t.assigned_to_name : t.created_by_name) || "Teammate";
+            return {
+                id: `deadline-${t.id}`, type: "deadline", kind: "task", parentId: t.id, title: t.title, subtitle: "", note: "", closed: false,
+                date, remindAt: new Date(`${date}T00:00:00+05:30`).toISOString(), review, submitted, priority: t.priority, frequency: t.frequency,
+                byId: by, byName: name(by), assigneeId: assignee, assigneeName: name(assignee), userIds: ids, names: ids.map(name),
+                state: date >= today ? "upcoming" : submitted ? "past" : "overdue",
+            };
+        });
+    }));
+    return lists.flat();
 }
 
 export async function listSchedule(req, res) {
@@ -98,13 +135,17 @@ export async function listSchedule(req, res) {
         const c = req.tctx, f = req.query;
         const limit = Math.min(Math.max(parseInt(f.limit, 10) || 30, 1), 200);
         const offset = Math.max(parseInt(f.offset, 10) || 0, 0);
+        const days = { from: isDate(f.from) ? f.from : "", to: isDate(f.to) ? f.to : "" };
         const range = {
             from: isDate(f.from) ? new Date(`${f.from}T00:00:00+05:30`).toISOString() : "",
             to: isDate(f.to) ? new Date(Date.parse(`${f.to}T00:00:00+05:30`) + 864e5).toISOString() : "",
         };
         // a custom role without Tasks must not see tasks here either
-        const kinds = (await memberCan(c.actorId, "sell.tasks")) ? ["task", "enquiry"] : ["enquiry"];
-        const rows = (await Promise.all(kinds.map((k) => load(k, c, range)))).flat();
+        const tasks = await memberCan(c.actorId, "sell.tasks");
+        const rows = (await Promise.all([
+            load("enquiry", c, range),
+            ...(tasks ? [load("task", c, range), loadDeadlines(c, days)] : []),
+        ])).flat();
 
         const seen = new Map();
         rows.forEach((r) => r.userIds.forEach((id, i) => seen.set(id, r.names[i])));
@@ -113,20 +154,20 @@ export async function listSchedule(req, res) {
 
         const words = String(f.q || "").toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
         const hit = rows.filter((r) => {
-            if (KINDS[f.kind] && r.kind !== f.kind) return false;
+            if (f.kind === "deadline" ? r.type !== "deadline" : KINDS[f.kind] && (r.type !== "reminder" || r.kind !== f.kind)) return false;
             if (isUuid(f.person) && !r.userIds.includes(f.person)) return false;
             const text = `${r.title} ${r.subtitle} ${r.note} ${r.byName} ${r.names.join(" ")}`.toLowerCase();
             return words.every((w) => text.includes(w));
         });
         const time = (r) => new Date(r.remindAt).getTime();
-        const upcoming = hit.filter((r) => r.state === "upcoming").sort((a, b) => time(a) - time(b) || (a.id < b.id ? -1 : 1));
-        const past = hit.filter((r) => r.state === "past").sort((a, b) => time(b) - time(a) || (a.id < b.id ? -1 : 1));
-        const list = f.state === "upcoming" ? upcoming : f.state === "past" ? past : [...upcoming, ...past];
+        const pick = (state, dir) => hit.filter((r) => r.state === state).sort((a, b) => dir * (time(a) - time(b)) || (a.id < b.id ? -1 : 1));
+        const groups = { overdue: pick("overdue", 1), upcoming: pick("upcoming", 1), past: pick("past", -1) };
+        const list = groups[f.state] || [...groups.overdue, ...groups.upcoming, ...groups.past];
 
         res.json({
             success: true, me: { id: c.actorId, role: c.role, isAdmin: c.isAdmin },
             items: list.slice(offset, offset + limit), total: list.length, hasMore: offset + limit < list.length,
-            counts: { all: hit.length, upcoming: upcoming.length, past: past.length },
+            counts: { all: hit.length, overdue: groups.overdue.length, upcoming: groups.upcoming.length, past: groups.past.length },
             people: [...seen].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name)),
         });
     } catch (e) {
