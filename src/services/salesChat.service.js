@@ -13,7 +13,7 @@
 import { supabaseAdmin as db } from "../config/supabase.js";
 import { emitToUser } from "./realtimeBroadcast.js";
 import { isUuid } from "./rfqValidation.js";
-import { APP_URL, ping } from "./salesThreads.service.js";
+import { APP_URL, hydrateEntries, ping } from "./salesThreads.service.js";
 import { syncThreadViews } from "./salesThreadSync.service.js";
 import { sendSalesChatWhatsApp } from "./whatsapp.service.js";
 
@@ -197,6 +197,21 @@ export async function notifyAdded({ row, userId, byName }) {
         });
         if (!r?.success) console.error(`[sales chat] FAILED added-notice enquiry=${row.id} user=${userId}: ${r?.error || "unknown error"}`);
     } catch (e) { console.error("[sales chat] added WhatsApp failed:", e?.message || e); }
+}
+
+// A grey log line in the thread ("Rahul set a reminder for ..."), shown live to everyone on it.
+// Best effort: the change it describes is already saved, so a failure here is only logged.
+export async function addSystemLine({ row, companyId, actorId, actorName, body }) {
+    try {
+        const { data, error } = await db.from("sales_thread_entries")
+            .insert({ enquiry_id: row.id, author_id: actorId, author_name: actorName, kind: "system", body }).select("*").single();
+        if (error) throw error;
+        const [entry] = await hydrateEntries([data]);
+        await syncThreadViews({ enquiryId: row.id, creatorId: row.created_by_actor_id, userIds: [actorId] });
+        const audience = await audienceOf(row, companyId);
+        audience.add(String(actorId));
+        for (const uid of audience) emitToUser(uid, "salesChat:message", { threadId: row.id, entry, senderId: actorId, senderName: actorName, preview: "" });
+    } catch (e) { console.error("[sales chat] system line failed:", e?.message || e); }
 }
 
 /* ------------------------------ after a message is saved ------------------------------ */

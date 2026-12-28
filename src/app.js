@@ -60,6 +60,7 @@ import tasksRoutes from "./routes/tasks.routes.js";
 import productQaRoutes from "./routes/productQa.routes.js";
 import adminWhatsappRoutes from "./routes/adminWhatsapp.routes.js";
 import adminSeoIndexRoutes from "./routes/adminSeoIndex.routes.js";
+import schedulerRoutes from "./routes/scheduler.routes.js";
 
 export function createApp() {
   const app = express();
@@ -136,6 +137,7 @@ export function createApp() {
   app.use("/api/auth", authRoutes);
   app.use("/api/impersonation", impersonationRoutes);
   app.use("/api/tasks", tasksRoutes);
+  app.use("/api/scheduler", schedulerRoutes);
   app.use("/api/seo", seoRoutes);
   app.use("/api/sales", salesRoutes);
   app.use("/api/seller/gst-access", gstAccessRoutes);

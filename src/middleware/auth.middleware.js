@@ -8,7 +8,7 @@ const AUTH_JWT_SECRET = process.env.AUTH_JWT_SECRET;
 
 const SALES_ALLOWED = [
   /^\/api\/auth\/me$/, /^\/api\/sales(\/|$)/, /^\/api\/sales-chat(\/|$)/, /^\/api\/geo(\/|$)/,
-  /^\/api\/tasks(\/|$)/, /^\/api\/notifications(\/|$)/,
+  /^\/api\/tasks(\/|$)/, /^\/api\/scheduler(\/|$)/, /^\/api\/notifications(\/|$)/,
 ];
 const SALES_READONLY = [/^\/api\/team$/];
 
@@ -25,7 +25,7 @@ async function isSalesperson(actorId) {
 }
 
 // These routes act as the logged-in person, never as the company owner.
-const OWN_IDENTITY = [/^\/api\/tasks(\/|$)/];
+const OWN_IDENTITY = [/^\/api\/(tasks|scheduler)(\/|$)/];
 
 async function usesOwnIdentity(req, actorId) {
   const p = pathOf(req);

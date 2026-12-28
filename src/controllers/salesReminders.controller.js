@@ -1,13 +1,14 @@
 // controllers/salesReminders.controller.js
-// Personal reminders on an enquiry. Seen only by the person who set it and the people it notifies.
+// Reminders on an enquiry. Open to the person who set it, the people it notifies and company admins (who can also change it).
+// Every change also adds a log line to the thread, so everyone on the enquiry sees that a reminder was set (never its note).
 import { supabaseAdmin as db } from "../config/supabase.js";
 import { getTeamContext } from "../services/team.service.js";
 import { isUuid } from "../services/rfqValidation.js";
-import { participantsOf, namesOf } from "../services/salesChat.service.js";
+import { participantsOf, namesOf, companyAdmins, addSystemLine, firstName } from "../services/salesChat.service.js";
+import { when, setLine, changeLine, deleteLine } from "../services/reminderLog.js";
 import { emitToUser } from "../services/realtimeBroadcast.js";
 
 const fail = (res, s, message) => res.status(s).json({ success: false, message });
-const when = (v) => new Date(v).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 const ok = ({ error, data }) => { if (error) throw error; return data; };
 
 // wraps every handler with the access check: thread owner, company admin or participant
@@ -24,7 +25,7 @@ const guard = (fn) => async (req, res) => {
         const owner = String(row.created_by_actor_id) === me;
         if (!owner && !ctx.isAdmin && !people.some((p) => p.userId === me)) return fail(res, 404, "Enquiry not found.");
         const name = (await namesOf([me])).get(me)?.name || "Teammate";
-        await fn(req, res, { me, name, row, people, canAssign: owner || ctx.isAdmin });
+        await fn(req, res, { me, name, row, people, canAssign: owner || ctx.isAdmin, isAdmin: ctx.isAdmin, companyId: ctx.companyId });
     } catch (e) {
         console.error("[sales reminders]", e?.message || e);
         fail(res, 500, "Something went wrong. Please try again.");
@@ -32,40 +33,54 @@ const guard = (fn) => async (req, res) => {
 };
 
 const log = async (id, name, detail) => ok(await db.from("sales_reminder_log").insert({ reminder_id: id, actor_name: name, detail }));
-const tell = (ids, enquiryId) => new Set(ids).forEach((u) => emitToUser(u, "salesReminder:changed", { threadId: enquiryId }));
+const thread = (c, line) => addSystemLine({ row: c.row, companyId: c.companyId, actorId: c.me, actorName: c.name, body: `${firstName(c.name)} ${line}` });
+const namer = async (c, ids) => { const names = await namesOf(ids); return (u) => names.get(u)?.name || "a teammate"; };
+const tell = (ids, c) => {
+    new Set(ids).forEach((u) => emitToUser(u, "salesReminder:changed", { threadId: c.row.id }));
+    companyAdmins(c.companyId).then((admins) => new Set([...ids, ...admins]).forEach((u) => emitToUser(u, "scheduler:changed", {})))
+        .catch((e) => console.error("[sales reminders] live update failed:", e?.message || e));
+};
 
 async function mine(c, reminderId) {
     if (!isUuid(reminderId)) return null;
     const r = ok(await db.from("sales_reminders").select("*, sales_reminder_targets(user_id, sent_at)")
         .eq("id", reminderId).eq("enquiry_id", c.row.id).is("deleted_at", null).maybeSingle());
     const ids = r?.sales_reminder_targets.map((t) => t.user_id) || [];
-    return r && (r.created_by === c.me || ids.includes(c.me)) ? { ...r, ids } : null;
+    return r && (r.created_by === c.me || ids.includes(c.me) || c.isAdmin) ? { ...r, ids } : null;
 }
 
 // validates time, note and people for both create and edit
 function read(body, c, old) {
+    const owner = old?.created_by || c.me;   // an admin editing someone's reminder doesn't become part of it
     const at = new Date(body?.remindAt || "").getTime();
     // 14 minutes allows for network delay; an unchanged time on edit is still accepted
     const unchanged = old && at === new Date(old.remind_at).getTime() && at > Date.now();
     if (!unchanged && !(at >= Date.now() + 14 * 60000)) return { error: "Pick a time at least 15 minutes from now." };
     if (at > Date.now() + 366 * 864e5) return { error: "Reminders can be set up to a year ahead." };
-    const allowed = new Set([c.me, ...(c.canAssign ? c.people.map((p) => p.userId) : []), ...(old?.ids || [])]);
+    const allowed = new Set([owner, c.me, ...(c.canAssign ? c.people.map((p) => p.userId) : []), ...(old?.ids || [])]);
     const extra = c.canAssign && Array.isArray(body.userIds) ? body.userIds.map(String).filter((u) => allowed.has(u)) : [];
-    const ids = [...new Set([c.me, ...extra])];
+    const ids = [...new Set([owner, ...extra])];
     return { at: new Date(at).toISOString(), note: String(body.note || "").trim().slice(0, 300), ids };
 }
 
+// ?focus=<id>: one reminder with its own history, for the Scheduler. Admins may open anyone's.
 export const listReminders = guard(async (req, res, c) => {
-    const rows = ok(await db.from("sales_reminders")
+    const focus = req.query.focus ? await mine(c, req.query.focus) : null;
+    if (req.query.focus && !focus) return fail(res, 404, "This reminder was deleted.");
+    let q = db.from("sales_reminders")
         .select("*, sales_reminder_targets(user_id), sales_reminder_log(id, actor_name, detail, created_at)")
-        .eq("enquiry_id", c.row.id).order("remind_at", { ascending: true }).limit(100));
-    const visible = rows.filter((r) => r.created_by === c.me || r.sales_reminder_targets.some((t) => t.user_id === c.me));
+        .eq("enquiry_id", c.row.id);
+    if (focus) q = q.eq("id", focus.id);
+    const rows = ok(await q.order("remind_at", { ascending: true }).limit(100));
+    const owner = focus?.created_by || c.me;
+    const visible = rows.filter((r) => (focus ? r.id === focus.id : r.created_by === c.me || r.sales_reminder_targets.some((t) => t.user_id === c.me)));
     const names = await namesOf(visible.flatMap((r) => r.sales_reminder_targets.map((t) => t.user_id)));
     res.json({
         success: true, me: c.me, canAssign: c.canAssign, closed: c.row.status === "closed",
-        people: c.canAssign ? c.people.filter((p) => p.userId !== c.me).map((p) => ({ userId: p.userId, name: p.name })) : [],
+        people: c.canAssign ? c.people.filter((p) => p.userId !== owner).map((p) => ({ userId: p.userId, name: p.name })) : [],
         items: visible.filter((r) => !r.deleted_at).map((r) => ({
-            id: r.id, remindAt: r.remind_at, note: r.note, mine: r.created_by === c.me, byName: r.created_by_name,
+            id: r.id, remindAt: r.remind_at, note: r.note, mine: r.created_by === c.me, canEdit: r.created_by === c.me || c.isAdmin,
+            byId: r.created_by, byName: r.created_by_name,
             userIds: r.sales_reminder_targets.map((t) => t.user_id),
             names: r.sales_reminder_targets.map((t) => (t.user_id === c.me ? "You" : names.get(t.user_id)?.name || "Teammate")),
         })),
@@ -81,35 +96,37 @@ export const createReminder = guard(async (req, res, c) => {
     const { error } = await db.from("sales_reminder_targets").insert(v.ids.map((user_id) => ({ reminder_id: r.id, user_id })));
     if (error) { await db.from("sales_reminders").delete().eq("id", r.id); throw error; }
     await log(r.id, c.name, `set a reminder for ${when(v.at)}${v.note ? `: ${v.note}` : ""}`);
-    tell(v.ids, c.row.id);
+    await thread(c, setLine(v.at, v.ids.filter((u) => u !== c.me).map(await namer(c, v.ids))));
+    tell(v.ids, c);
     res.json({ success: true });
 });
 
 export const updateReminder = guard(async (req, res, c) => {
     const old = await mine(c, req.params.reminderId);
-    if (!old || old.created_by !== c.me) return fail(res, 403, "Only the person who set this reminder can edit it.");
+    if (!old || (old.created_by !== c.me && !c.isAdmin)) return fail(res, 403, "Only the person who set this reminder can edit it.");
     const v = read(req.body, c, old);
     if (v.error) return fail(res, 400, v.error);
+    const line = changeLine(old, v, await namer(c, [...v.ids, ...old.ids]), old.created_by === c.me ? "" : old.created_by_name);
+    if (!line) return res.json({ success: true });
     ok(await db.from("sales_reminders").update({ remind_at: v.at, note: v.note }).eq("id", old.id));
     // re-arm everyone, then drop the people who were unticked
     ok(await db.from("sales_reminder_targets").upsert(v.ids.map((user_id) => ({ reminder_id: old.id, user_id, sent_at: null }))));
     const gone = old.ids.filter((u) => !v.ids.includes(u));
     if (gone.length) ok(await db.from("sales_reminder_targets").delete().eq("reminder_id", old.id).in("user_id", gone));
-    await log(old.id, c.name, `changed it from ${when(old.remind_at)} to ${when(v.at)}${v.note !== old.note ? `, note: ${v.note || "removed"}` : ""}`);
-    tell([...v.ids, ...old.ids], c.row.id);
+    await log(old.id, c.name, `${when(v.at) === when(old.remind_at) ? "updated it" : `changed it from ${when(old.remind_at)} to ${when(v.at)}`}${v.note !== (old.note || "") ? `, note: ${v.note || "removed"}` : ""}`);
+    await thread(c, line);
+    tell([...v.ids, ...old.ids], c);
     res.json({ success: true });
 });
 
 export const deleteReminder = guard(async (req, res, c) => {
     const old = await mine(c, req.params.reminderId);
     if (!old) return fail(res, 404, "Reminder not found.");
-    if (old.created_by === c.me) {
-        ok(await db.from("sales_reminders").update({ deleted_at: new Date().toISOString() }).eq("id", old.id));
-        await log(old.id, c.name, `deleted the reminder of ${when(old.remind_at)}`);
-    } else {
-        ok(await db.from("sales_reminder_targets").delete().eq("reminder_id", old.id).eq("user_id", c.me));
-        await log(old.id, c.name, "removed themselves from this reminder");
-    }
-    tell([...old.ids, old.created_by], c.row.id);
+    // nobody can switch off a reminder for themselves: everyone on it is reminded until its setter or an admin deletes it
+    if (old.created_by !== c.me && !c.isAdmin) return fail(res, 403, "Only the person who set this reminder or an admin can delete it.");
+    ok(await db.from("sales_reminders").update({ deleted_at: new Date().toISOString() }).eq("id", old.id));
+    await log(old.id, c.name, `deleted the reminder of ${when(old.remind_at)}`);
+    await thread(c, deleteLine(old, old.created_by === c.me ? "" : old.created_by_name));
+    tell([...old.ids, old.created_by], c);
     res.json({ success: true });
 });
