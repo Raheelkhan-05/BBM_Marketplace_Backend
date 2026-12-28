@@ -575,11 +575,12 @@ export async function getBrandItemSellerOffer(req, res) {
 
 // ── Shared product link (/p/:submissionId) ───────────────────────────
 // Logged in  -> full payload (unchanged), plus the shop name.
-// Logged out -> a PRICE-FREE preview, and only for live, PUBLIC listings.
+// Logged out -> a preview with the public price, and only for live, PUBLIC listings.
 //               Restricted listings answer LOGIN_REQUIRED.
 //
-// The guest payload is built from an ALLOW-LIST, never by deleting price fields, so a price
-// column added to the database function later can never leak to a logged-out visitor.
+// The guest payload is built from an ALLOW-LIST, never by deleting fields, so a column added to the
+// database function later can never leak to a logged-out visitor. The price is the listing's public
+// price, the same one the product page shows: the database function is called without a buyer.
 const GUEST_PRODUCT_KEYS = [
     "id", "brandItemId", "brand_item_id", "slug", "name",
     "brand_name", "brandName", "brand_image", "brandImage",
@@ -588,6 +589,7 @@ const GUEST_PRODUCT_KEYS = [
 ];
 const GUEST_SELLER_KEYS = [
     "submission_id", "shop_name", "unit", "moq", "stock_type",
+    "price", "gst_percent", "quantity_discounts",
     "dispatch_time_days", "production_lead_time_days", "delivery_timeline",
     "return_policy", "warranty", "freight_included",
     "dispatch_district", "dispatch_state",

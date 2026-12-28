@@ -74,7 +74,7 @@ router.get("/home-sections", optionalAuth, optionalSellerProfile, getHomeSection
 router.get("/brand-items-feed", optionalAuth, optionalSellerProfile, getBrandItemsFeed);
 router.get("/brand-items/:brandItemId/sellers", optionalAuth, optionalSellerProfile, getBrandItemSellers);
 router.get("/brand-items/:brandItemId/seller-offer", optionalAuth, optionalSellerProfile, getBrandItemSellerOffer);
-// Shared product link: guests get a price-free preview of PUBLIC listings; the controller decides.
+// Shared product link: guests get a preview (public price) of PUBLIC listings; the controller decides.
 router.get("/shared/:submissionId", optionalAuth, optionalSellerProfile, getSharedProductLink);
 router.get("/seller-listing/lowest-price/:genericProductBrandId", optionalAuth, optionalSellerProfile, getLowestPriceForBrandItem);
 
