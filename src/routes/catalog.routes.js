@@ -30,6 +30,7 @@ import {
 import { getGroupBanners } from "../controllers/groupBanners.controller.js";
 import { getHomeSections } from "../controllers/homeSections.controller.js"; // NEW (Stage 4)
 import { getEntityBanners } from "../controllers/entityBanners.controller.js";
+import { getMarketSummary } from "../services/listPage.service.js";
 
 const router = Router();
 
@@ -56,6 +57,18 @@ router.get("/group-banners", getGroupBanners);
 router.get("/entity-banners/:type", getEntityBanners);
 
 // NEW (Stage 4) — Home shelves: Deal of the Day, Featured, Limited stock, New arrivals.
+// Real brand and product counts for the marketing pages. Public and the same for everyone.
+router.get("/summary", async (req, res) => {
+    try {
+        const summary = await getMarketSummary();
+        res.set("Cache-Control", "public, max-age=300");
+        res.json({ success: true, ...summary });
+    } catch (e) {
+        console.error("[catalog] summary failed:", e?.message);
+        res.status(500).json({ success: false, message: "Couldn't load the summary." });
+    }
+});
+
 router.get("/home-sections", optionalAuth, optionalSellerProfile, getHomeSections);
 
 router.get("/brand-items-feed", optionalAuth, optionalSellerProfile, getBrandItemsFeed);

@@ -268,9 +268,9 @@ async function load({ slug, group, entity, site, description }) {
 const cache = new Map();    // page key -> { t, value }
 const inflight = new Map(); // page key -> Promise
 
-function refresh(key, args) {
+function refresh(key, loader) {
     if (inflight.has(key)) return inflight.get(key);
-    const p = load(args)
+    const p = loader()
         .then((value) => {
             cache.delete(key);
             cache.set(key, { t: Date.now(), value });
@@ -286,15 +286,30 @@ export const isListPage = (slug) => /^\/(brands|sellers)?$|^\/(brand|seller)\/[^
 
 // args: { slug, group, entity: { name, place }, site, description }
 // Returns { body, jsonLd, groupName? }, or null when there is nothing to show.
-export async function getListPage(args) {
-    const key = `${args.slug}|${args.group || ""}`;
+export const getListPage = (args) => cached(`${args.slug}|${args.group || ""}`, () => load(args));
+
+async function cached(key, loader) {
     const hit = cache.get(key);
     const age = hit ? Date.now() - hit.t : Infinity;
     if (age < FRESH_MS) return hit.value;
-    const next = refresh(key, args);
+    const next = refresh(key, loader);
     if (age < STALE_MS) {
         next.catch((e) => console.error("[seo] list refresh failed:", e?.message));
         return hit.value;
     }
     return next;
 }
+
+/* ───────────── real numbers for the Home, Buy, Sell and login pages ───────────── */
+
+// Every brand and the number of products a signed-out visitor can see, biggest brand first.
+export const getMarketSummary = () => cached("summary", async () => {
+    const [{ items }, brands] = await Promise.all([loadFeed({}), loadBrands()]);
+    return {
+        product_count: items.reduce((n, it) => n + (it.row_type === "group" ? Number(it.variant_count) || 0 : 1), 0),
+        brands: brands
+            .filter((b) => Number(b.item_count) > 0)
+            .sort((a, b) => b.item_count - a.item_count)
+            .map((b) => ({ brand_name: b.brand_name, brand_image: b.brand_image || null, item_count: Number(b.item_count) })),
+    };
+});
