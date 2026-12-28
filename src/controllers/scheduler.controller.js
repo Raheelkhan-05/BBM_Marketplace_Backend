@@ -7,7 +7,7 @@
 //   ?state=overdue|upcoming|past &kind=task|enquiry (reminders) |deadline &person=<userId> &from=&to= (YYYY-MM-DD, IST) &q= &limit= &offset=
 import { supabaseAdmin as db } from "../config/supabase.js";
 import { isUuid } from "../services/rfqValidation.js";
-import { fmtDay, isDate, todayIST } from "../services/tasks.service.js";
+import { isDate, todayIST } from "../services/tasks.service.js";
 import { memberCan } from "../middleware/rolePermissions.js";
 
 const STEP = 1000, CAP = 5000, CHUNK = 150;
@@ -31,13 +31,13 @@ async function byIds(ids, run) {
 const KINDS = {
     task: {
         table: "task_reminders", targets: "task_reminder_targets", parent: "task_id",
-        parents: (ids, c) => db.from("tasks").select("id, title, state, frequency, due_date, next_review_at").in("id", ids).eq("company_id", c.companyId),
+        parents: (ids, c) => db.from("tasks").select("id, title, state, priority, frequency, due_date, next_review_at").in("id", ids).eq("company_id", c.companyId),
         mine: async (ids, c) => new Set((await byIds(ids, (x) => db.from("task_participants").select("task_id").eq("user_id", c.actorId).in("task_id", x))).map((r) => r.task_id)),
         view: (t) => {
             const review = t.frequency !== "one_time", date = review ? t.next_review_at : t.due_date;
             return {
-                title: t.title, subtitle: date ? `${review ? "Review" : "Due"} ${fmtDay(date)}` : "", closed: t.state === "completed",
-                dueDate: date || "", late: t.state === "open" && !!date && date < todayIST(),
+                title: t.title, subtitle: "", closed: t.state === "completed", submitted: t.state === "submitted",
+                priority: t.priority, frequency: t.frequency, review, dueDate: date || "", late: t.state === "open" && !!date && date < todayIST(),
             };
         },
     },
