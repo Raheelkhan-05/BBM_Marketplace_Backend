@@ -1,12 +1,13 @@
 // controllers/scheduler.controller.js
 // GET /api/scheduler: task deadlines plus task and enquiry reminders in one list.
+// One entry per task / enquiry: its next reminder, or the due date when no reminder is coming up (see onePerParent).
 // Overdue deadlines first (oldest on top), then upcoming (soonest on top), then the past reminders (latest on top).
 // Everyone sees the tasks they are on and the reminders they are part of. Admins see those of the whole company.
 // Runs after taskContext (req.tctx). Nothing is changed here: the task and reminder routes do that.
 //   ?state=overdue|upcoming|past &kind=task|enquiry (reminders) |deadline &person=<userId> &from=&to= (YYYY-MM-DD, IST) &q= &limit= &offset=
 import { supabaseAdmin as db } from "../config/supabase.js";
 import { isUuid } from "../services/rfqValidation.js";
-import { isDate, todayIST } from "../services/tasks.service.js";
+import { fmtDay, isDate, todayIST } from "../services/tasks.service.js";
 import { memberCan } from "../middleware/rolePermissions.js";
 
 const STEP = 1000, CAP = 5000, CHUNK = 150;
@@ -30,9 +31,15 @@ async function byIds(ids, run) {
 const KINDS = {
     task: {
         table: "task_reminders", targets: "task_reminder_targets", parent: "task_id",
-        parents: (ids, c) => db.from("tasks").select("id, title, state, priority, due_date").in("id", ids).eq("company_id", c.companyId),
+        parents: (ids, c) => db.from("tasks").select("id, title, state, frequency, due_date, next_review_at").in("id", ids).eq("company_id", c.companyId),
         mine: async (ids, c) => new Set((await byIds(ids, (x) => db.from("task_participants").select("task_id").eq("user_id", c.actorId).in("task_id", x))).map((r) => r.task_id)),
-        view: (t) => ({ title: t.title, subtitle: t.due_date ? `Due ${t.due_date.split("-").reverse().join("-")}` : "", closed: t.state === "completed" }),
+        view: (t) => {
+            const review = t.frequency !== "one_time", date = review ? t.next_review_at : t.due_date;
+            return {
+                title: t.title, subtitle: date ? `${review ? "Review" : "Due"} ${fmtDay(date)}` : "", closed: t.state === "completed",
+                dueDate: date || "", late: t.state === "open" && !!date && date < todayIST(),
+            };
+        },
     },
     enquiry: {
         table: "sales_reminders", targets: "sales_reminder_targets", parent: "enquiry_id",
@@ -118,15 +125,33 @@ async function loadDeadlines(c, { from, to }) {
             // a review is also the owner's job, so it is on both people's schedule
             const ids = [...new Set(review ? [assignee, by] : [assignee])];
             const name = (u) => nameOf.get(u) || (u === assignee ? t.assigned_to_name : t.created_by_name) || "Teammate";
+            const late = date < today && !submitted;
             return {
                 id: `deadline-${t.id}`, type: "deadline", kind: "task", parentId: t.id, title: t.title, subtitle: "", note: "", closed: false,
-                date, remindAt: new Date(`${date}T00:00:00+05:30`).toISOString(), review, submitted, priority: t.priority, frequency: t.frequency,
+                date, dueDate: date, late, remindAt: new Date(`${date}T00:00:00+05:30`).toISOString(), review, submitted, priority: t.priority, frequency: t.frequency,
                 byId: by, byName: name(by), assigneeId: assignee, assigneeName: name(assignee), userIds: ids, names: ids.map(name),
-                state: date >= today ? "upcoming" : submitted ? "past" : "overdue",
+                state: date >= today ? "upcoming" : late ? "overdue" : "past",
             };
         });
     }));
     return lists.flat();
+}
+
+// A task due today is due by the end of the day, so it comes after the timed reminders of that day.
+const time = (r) => new Date(r.remindAt).getTime() + (r.type === "deadline" ? 864e5 - 1 : 0);
+
+// The next reminder stands for the task / enquiry. Without one the due date does, so unfinished work never hides behind
+// a reminder that has passed. Only then the latest passed reminder.
+const rank = (r) => (r.type === "reminder" ? (r.state === "upcoming" ? 0 : 2) : r.state === "past" ? 3 : 1);
+function onePerParent(rows) {
+    const best = new Map(), coming = new Map();
+    for (const r of rows) {
+        const k = `${r.kind}:${r.parentId}`, b = best.get(k);
+        if (rank(r) === 0) coming.set(k, (coming.get(k) || 0) + 1);
+        const d = b ? rank(r) - rank(b) || (r.state === "past" ? time(b) - time(r) : time(r) - time(b)) : -1;
+        if (d < 0) best.set(k, r);
+    }
+    return [...best].map(([k, r]) => ({ ...r, more: Math.max((coming.get(k) || 0) - 1, 0) }));   // more: other reminders still to come
 }
 
 export async function listSchedule(req, res) {
@@ -153,21 +178,23 @@ export async function listSchedule(req, res) {
         c.people.forEach((p) => { if (c.isAdmin || p.userId === f.person) seen.set(p.userId, p.name); });
 
         const words = String(f.q || "").toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
-        const hit = rows.filter((r) => {
+        // merged after filtering: a person or type filter still finds the entry that matches it
+        const hit = onePerParent(rows.filter((r) => {
             if (f.kind === "deadline" ? r.type !== "deadline" : KINDS[f.kind] && (r.type !== "reminder" || r.kind !== f.kind)) return false;
             if (isUuid(f.person) && !r.userIds.includes(f.person)) return false;
             const text = `${r.title} ${r.subtitle} ${r.note} ${r.byName} ${r.names.join(" ")}`.toLowerCase();
             return words.every((w) => text.includes(w));
-        });
-        const time = (r) => new Date(r.remindAt).getTime();
+        }));
         const pick = (state, dir) => hit.filter((r) => r.state === state).sort((a, b) => dir * (time(a) - time(b)) || (a.id < b.id ? -1 : 1));
         const groups = { overdue: pick("overdue", 1), upcoming: pick("upcoming", 1), past: pick("past", -1) };
-        const list = groups[f.state] || [...groups.overdue, ...groups.upcoming, ...groups.past];
+        const all = [...groups.overdue, ...groups.upcoming, ...groups.past];
+        const late = all.filter((r) => r.late);   // includes overdue tasks listed by their next reminder
+        const list = f.state === "overdue" ? late : groups[f.state] || all;
 
         res.json({
             success: true, me: { id: c.actorId, role: c.role, isAdmin: c.isAdmin },
             items: list.slice(offset, offset + limit), total: list.length, hasMore: offset + limit < list.length,
-            counts: { all: hit.length, overdue: groups.overdue.length, upcoming: groups.upcoming.length, past: groups.past.length },
+            counts: { all: hit.length, overdue: late.length, upcoming: groups.upcoming.length, past: groups.past.length },
             people: [...seen].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name)),
         });
     } catch (e) {
