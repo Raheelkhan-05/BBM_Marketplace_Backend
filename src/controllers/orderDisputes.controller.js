@@ -13,6 +13,7 @@ import { notifyUser, notifyOrderChanged, notifyUserOrdersChanged } from "../serv
 import { notifyAdmins } from "../services/notifications.service.js";
 import { notifyIfWalletJustBlocked } from "../services/walletNotifications.service.js";
 import { processRefundQueue } from "../services/payments.service.js";
+import { captureServer } from "../services/analytics.service.js";
 import {
     CANCELLABLE_STATUSES, CANCEL_REASONS, MAX_CANCEL_TEXT,
     DESIRED_RESOLUTIONS, findCategory, labelFor,
@@ -127,6 +128,8 @@ export async function cancelMyOrder(req, res) {
         row = Array.isArray(data) ? data[0] : data;
     }
 
+    captureServer(req, "order_cancelled_by_buyer", { reason: reasonCode, was_paid: !wasUnpaid });
+
     // Persist the structured reason (best effort — the order IS cancelled either way).
     let reasonUpdate = supabase.from("orders")
         .update({ cancel_reason_code: reasonCode, cancel_reason_text: reasonText || null })
@@ -231,6 +234,7 @@ export async function raiseDispute(req, res) {
         if (status === 500) console.error("[raiseDispute] rpc failed:", error);
         return res.status(status).json({ success: false, code: (error.message || "").trim(), message });
     }
+    captureServer(req, "order_dispute_raised");
     const row = Array.isArray(data) ? data[0] : data;
 
     await notifyOrderChanged(orderId, { status: "delivered", dispute: "open" });
