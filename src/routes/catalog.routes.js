@@ -29,6 +29,7 @@ import {
 } from "../controllers/catalog.controller.js";
 import { getGroupBanners } from "../controllers/groupBanners.controller.js";
 import { getHomeSections } from "../controllers/homeSections.controller.js"; // NEW (Stage 4)
+import { getHomeStart } from "../controllers/homeStart.controller.js";
 import { getEntityBanners } from "../controllers/entityBanners.controller.js";
 import { getMarketSummary } from "../services/listPage.service.js";
 
@@ -68,6 +69,9 @@ router.get("/summary", async (req, res) => {
         res.status(500).json({ success: false, message: "Couldn't load the summary." });
     }
 });
+
+// Everything Home shows a signed-out visitor, in one answer. Kept by Vercel (see the controller).
+router.get("/home-start", getHomeStart);
 
 router.get("/home-sections", optionalAuth, optionalSellerProfile, getHomeSections);
 
