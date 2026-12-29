@@ -63,7 +63,7 @@ export async function getHomeStart(_req, res) {
         // the kept copy at once while a new one is fetched. The page refreshes its prices after it has opened.
         const complete = Object.keys(PARTS).every((name) => body[name]);
         if (complete && body !== cached?.body) cached = { t: Date.now(), body };
-        res.set("Cache-Control", complete ? "public, max-age=0, s-maxage=60, stale-while-revalidate=600" : "no-store");
+        res.set("Cache-Control", complete ? "public, max-age=0, s-maxage=60, stale-while-revalidate=21600" : "no-store");
         return res.json(body);
     } catch (e) {
         console.error("[home-start] failed:", e?.message || e);
