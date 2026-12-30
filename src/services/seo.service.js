@@ -180,6 +180,7 @@ const STATIC_DEFAULTS = {
 };
 
 
+// Returns null when there is no such brand. Throws on a database error, like lookupProduct below.
 async function lookupBrand(name) {
     const { data, error } = await supabaseAdmin
         .from("hs_generic_product_brands")
@@ -192,7 +193,8 @@ async function lookupBrand(name) {
         .is("deleted_at", null)
         .limit(20);
 
-    if (error || !data?.length) return null;
+    if (error) throw error;
+    if (!data?.length) return null;
 
     return {
         name: data[0].brand_name,
@@ -223,14 +225,19 @@ async function brandHasListings(name) {
 }
 
 
+export const brandExists = async (name) => Boolean(await lookupBrand(name));
+
+
+// Returns null when there is no such shop. Throws on a database error.
 async function lookupSeller(slug) {
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
         .from("seller_profiles")
         .select("display_name, city, state, logo_url, status")
         .eq("shop_slug", slug)
         .is("deleted_at", null)
         .maybeSingle();
 
+    if (error) throw error;
     return data || null;
 }
 
@@ -667,6 +674,19 @@ async function ssrContent(slug, group, description) {
     return getListPage({ slug, group, entity, site: SITE, description });
 }
 
+// True only when the database clearly says that this product, brand or shop does not exist, so that crawlers get a
+// real "404 Not Found" (frontend/middleware.js). One without sellers or products still exists. Any database error
+// throws and the answer stays "200": a short outage must never remove a good page from Google.
+async function isGone(slug) {
+    const productKey = productKeyFromPath(slug);
+    if (productKey) return !(await lookupProduct(productKey));
+
+    const key = slug.split("/")[2];
+    if (pageType(slug) === "brand") return !(await brandExists(key));
+    if (pageType(slug) === "seller") return !(await lookupSeller(key));
+    return false;
+}
+
 // The crawler waits for the page text at most this long. A slower load still finishes and is kept for
 // the next visit. middleware.js gives up a little later.
 const CONTENT_WAIT_MS = 6000;
@@ -686,7 +706,7 @@ export async function getSsrPage(slug, group) {
                 timer = setTimeout(() => reject(new Error("took too long")), CONTENT_WAIT_MS);
             }),
         ]);
-        if (!content) return meta;
+        if (!content) return (await isGone(slug)) ? { ...meta, notFound: true } : meta;
         const { groupName, ...page } = content;
         return { ...(groupName ? groupMeta(meta, groupName) : meta), ...page };
     } catch (e) {

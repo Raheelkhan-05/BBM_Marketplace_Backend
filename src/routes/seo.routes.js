@@ -7,7 +7,7 @@ import { requireSeoAdmin } from "../middleware/seoAuth.middleware.js";
 import { seoRequestLogger } from "../middleware/seoRequestLogger.middleware.js";
 import {
     SITE, normalizeSlug, getSeo, listSeo, upsertSeo, getSsrPage,
-    getSitemap, requestIndexing, logChange, FIELDS,
+    brandExists, getSitemap, requestIndexing, logChange, FIELDS,
 } from "../services/seo.service.js";
 import { getPublicBrand } from "../services/brandContent.service.js";
 
@@ -52,9 +52,13 @@ router.get("/ssr-meta", wrap(async (req, res) => {
 router.get("/brand", wrap(async (req, res) => {
     const name = String(req.query.name || "").trim();
     if (!name || name.length > 120) return res.status(400).json({ success: false, message: "name is required" });
-    const brand = await getPublicBrand(name);
+    const [brand, exists] = await Promise.all([
+        getPublicBrand(name),
+        // Not sure is not missing: only a clear answer shows visitors the "not found" page.
+        brandExists(name).catch(() => true),
+    ]);
     res.set("Cache-Control", "public, max-age=120, stale-while-revalidate=3600");
-    res.json({ success: true, ...brand });
+    res.json({ success: true, exists, ...brand });
 }));
 
 // /sitemap = your existing path (Vercel rewrite target); /sitemap.xml = same thing
