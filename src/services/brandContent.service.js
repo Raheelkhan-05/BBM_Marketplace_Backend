@@ -187,13 +187,24 @@ const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } 
 
 const PROMPT_NAMES = 80;
 
+// Every product name of the brand. The database gives at most 1000 rows per call, and a brand can have more:
+// with only the first part, correct numbers from the rest were reported as "not found in your products".
+const NAMES_PAGE = 1000;
+async function productNames(brandName) {
+    const like = brandName.replace(/[\\%_]/g, "\\$&");
+    const out = [];
+    for (;;) {
+        const { data, error } = await db.from("hs_generic_product_brands").select("name, brand_name")
+            .ilike("brand_name", like).eq("review_status", "approved").is("deleted_at", null)
+            .order("name").order("id").range(out.length, out.length + NAMES_PAGE - 1);
+        if (error) throw error;
+        out.push(...data);
+        if (data.length < NAMES_PAGE) return out;
+    }
+}
+
 async function brandFacts(brand) {
-    const feedOf = loadFeed({ brand: brand.brand_name });
-    const like = brand.brand_name.replace(/[\\%_]/g, "\\$&");
-    const named = db.from("hs_generic_product_brands").select("name, brand_name")
-        .ilike("brand_name", like).eq("review_status", "approved").is("deleted_at", null).order("name").limit(1000);
-    const [{ items }, { data, error }] = await Promise.all([feedOf, named]);
-    if (error) throw error;
+    const [{ items }, data] = await Promise.all([loadFeed({ brand: brand.brand_name }), productNames(brand.brand_name)]);
 
     const families = items.filter((i) => i.row_type === "group").map((i) => ({ name: i.name, count: Number(i.variant_count) || 0 }));
     const categories = [...new Set(items.map((i) => [i.category_name, i.subcategory_name].filter(Boolean).join(" > ")).filter(Boolean))];
