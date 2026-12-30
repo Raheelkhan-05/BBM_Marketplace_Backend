@@ -1,7 +1,8 @@
 
 // src/services/seo.service.js
 import { supabaseAdmin } from "../config/supabase.js";
-import { buildProductSeo } from "./productSeo.js";
+import { getLiveContent } from "./brandContent.service.js";
+import { brandLabel, buildProductSeo } from "./productSeo.js";
 import { getProductPage } from "./productPage.service.js";
 import { getListPage, isListPage } from "./listPage.service.js";
 import { isUuid, productKeyFromPath, productPath } from "../utils/productPath.js";
@@ -306,9 +307,12 @@ export async function buildDefault(slug) {
         const b = await lookupBrand(slug.split("/")[2]);
 
         if (b) {
-            title = `${b.name} Wholesale Products | BBM`;
+            const about = await getLiveContent(b.name);
+            const name = about?.display_name || brandLabel(b.name);
 
-            desc = `Buy ${b.name} products wholesale on BBM. Compare verified sellers, MOQs and delivery times.`;
+            title = about?.meta_title || `${name} Wholesale Products | BBM`;
+
+            desc = about?.meta_description || `Buy ${name} products wholesale on BBM. Compare verified sellers, MOQs and delivery times.`;
 
             image = b.image || image;
 
@@ -649,6 +653,7 @@ async function ssrContent(slug, group, description) {
     if (pageType(slug) === "brand") {
         entity = await lookupBrand(key);
         if (!entity) return null;
+        entity.about = await getLiveContent(entity.name);
     } else if (pageType(slug) === "seller") {
         const s = await lookupSeller(key);
         if (s?.status !== "approved" || !s.display_name) return null;

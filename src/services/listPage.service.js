@@ -110,14 +110,42 @@ const listLd = (site, name, rows) => ({
 
 const result = (body, ld) => ({ body, jsonLd: ld.filter(Boolean).map(safeJson) });
 
-export function renderFeedPage({ site, path, h1, intro, crumbs, items }) {
+// The brand text from the admin page "Brand Content", as on the page itself (frontend BrandAbout.jsx).
+function aboutHtml(name, a) {
+    return [
+        ...a.sections.map((s) => `<h2>${esc(s.heading)}</h2><p>${esc(s.text)}</p>`),
+        a.facts.length || a.website ? `<h2>${esc(`${name} at a glance`)}</h2>${list([
+            ...a.facts.map((f) => esc(`${f.label}: ${f.value}`)),
+            ...(a.website ? [`Website: <a href="${esc(a.website)}" rel="nofollow noopener">${esc(a.website)}</a>`] : []),
+        ])}` : "",
+        a.faqs.length ? `<h2>${esc(`Questions about ${name}`)}</h2>${a.faqs.map((f) => `<h3>${esc(f.q)}</h3><p>${esc(f.a)}</p>`).join("")}` : "",
+    ].filter(Boolean);
+}
+
+const brandLd = (site, path, name, image, about) => ({
+    "@context": "https://schema.org",
+    "@type": "CollectionPage",
+    name: `${name} products`,
+    url: site + path,
+    about: {
+        "@type": "Brand", name,
+        ...(about && { description: about.intro }),
+        ...(image && { logo: image }),
+        ...(about?.website && { url: about.website }),
+    },
+});
+
+export function renderFeedPage({ site, path, h1, intro, crumbs, items, after = [], ld = [] }) {
     const rows = items.map((it) => feedRow(it, path));
     return result(
         page({
             crumbs, h1, intro,
-            sections: rows.length ? [`<h2>Products and wholesale prices</h2>`, feedHtml(rows)] : [`<p>No products are listed here right now.</p>`],
+            sections: [
+                ...(rows.length ? [`<h2>Products and wholesale prices</h2>`, feedHtml(rows)] : [`<p>No products are listed here right now.</p>`]),
+                ...after,
+            ],
         }),
-        [rows.length && listLd(site, h1, rows), crumbsLd(site, [...crumbs, [h1, path]])]
+        [rows.length && listLd(site, h1, rows), crumbsLd(site, [...crumbs, [h1, path]]), ...ld]
     );
 }
 
@@ -179,7 +207,7 @@ async function rpc(name, args) {
     throw new Error(`${name}: ${last.message}`);
 }
 
-async function loadFeed({ brand = null, shop = null, group = null }) {
+export async function loadFeed({ brand = null, shop = null, group = null }) {
     const items = [];
     let info = null;
     for (let offset = 0; offset < MAX_ITEMS; offset += PAGE) {
@@ -227,7 +255,8 @@ async function load({ slug, group, entity, site, description }) {
     const isBrand = kind === "brand";
     const isShop = kind === "seller";
     const path = isBrand ? brandPath(entity.name) : isShop ? `/seller/${encodeURIComponent(key)}` : "/home";
-    const title = isBrand ? brandLabel(entity.name) : isShop ? entity.name : "BBM";
+    const about = isBrand ? entity.about : null;
+    const title = isBrand ? about?.display_name || brandLabel(entity.name) : isShop ? entity.name : "BBM";
     const filter = { brand: isBrand ? entity.name : null, shop: isShop ? key : null };
 
     if (group) {
@@ -246,7 +275,9 @@ async function load({ slug, group, entity, site, description }) {
     if (isBrand || isShop) {
         const { items } = await loadFeed(filter);
         return renderFeedPage({
-            site, path, items, intro: description,
+            site, path, items, intro: about?.intro || description,
+            after: about ? aboutHtml(title, about) : [],
+            ld: isBrand ? [brandLd(site, path, title, entity.image, about)] : [],
             h1: isBrand ? `${title} products` : `${title}${entity.place ? `, ${entity.place}` : ""}`,
             crumbs: [["BBM", "/home"], isBrand ? ["Brands", "/brands"] : ["Sellers", "/sellers"]],
         });
@@ -284,7 +315,12 @@ function refresh(key, loader) {
 
 export const isListPage = (slug) => /^\/(brands|sellers)?$|^\/(brand|seller)\/[^/]+$/.test(slug);
 
-// args: { slug, group, entity: { name, place }, site, description }
+// After an admin changed the text of a page.
+export function forgetListPage(slug) {
+    for (const key of cache.keys()) if (key.startsWith(`${slug}|`)) cache.delete(key);
+}
+
+// args: { slug, group, entity: { name, place, image, about }, site, description }
 // Returns { body, jsonLd, groupName? }, or null when there is nothing to show.
 export const getListPage = (args) => cached(`${args.slug}|${args.group || ""}`, () => load(args));
 

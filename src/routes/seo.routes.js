@@ -9,6 +9,7 @@ import {
     SITE, normalizeSlug, getSeo, listSeo, upsertSeo, getSsrPage,
     getSitemap, requestIndexing, logChange, FIELDS,
 } from "../services/seo.service.js";
+import { getPublicBrand } from "../services/brandContent.service.js";
 
 const router = Router();
 router.use(seoRequestLogger);
@@ -45,6 +46,15 @@ router.get("/ssr-meta", wrap(async (req, res) => {
     if (!req.query.path) return res.status(400).json({ success: false, message: "path is required" });
     res.set("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
     res.json(await getSsrPage(normalizeSlug(req.query.path), req.query.group));
+}));
+
+// The brand's name with the right capitals, and the text about it (admin page "Brand Content").
+router.get("/brand", wrap(async (req, res) => {
+    const name = String(req.query.name || "").trim();
+    if (!name || name.length > 120) return res.status(400).json({ success: false, message: "name is required" });
+    const brand = await getPublicBrand(name);
+    res.set("Cache-Control", "public, max-age=120, stale-while-revalidate=3600");
+    res.json({ success: true, ...brand });
 }));
 
 // /sitemap = your existing path (Vercel rewrite target); /sitemap.xml = same thing
