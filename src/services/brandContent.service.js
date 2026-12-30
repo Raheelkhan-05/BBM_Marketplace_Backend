@@ -84,6 +84,46 @@ const RELATION = /\b(authori[sz]ed|official (?:dealer|distributor|partner|seller
 const CONTACT = /(₹|\bRs\.? ?\d|\bINR\b|[\w.]+@[\w-]+\.\w+|\b[6-9]\d{9}\b)/;
 const digits = (s) => String(s).match(/\d+(?:[.,]\d+)*/g) || [];
 
+// Brand pages that differ only in the name are what Google calls scaled or duplicate content. So every text is
+// compared with all other brands. Brand names and numbers are taken out first: swapping those does not make it new.
+const RUN = 4;           // words in a row that count as copied
+const COPY_WARN = 0.12;  // share of the text also found in ONE other brand
+const COPY_STOP = 0.3;
+
+function wordRuns(c, names) {
+    const own = names.map((n) => n.toLowerCase()).filter(Boolean);
+    const runs = new Set();
+    const parts = [c.intro, ...c.sections.flatMap((s) => [s.heading, s.text]), ...c.faqs.flatMap((f) => [f.q, f.a])];
+    for (const part of parts) {
+        let t = ` ${String(part || "").toLowerCase()} `;
+        for (const n of own) t = t.replaceAll(n, " # ");
+        const w = t.replace(/\d+/g, " ").match(/[a-z#]+/g) || [];
+        for (let i = 0; i + RUN <= w.length; i++) runs.add(w.slice(i, i + RUN).join(" "));
+    }
+    return runs;
+}
+
+const bare = (text, name) => text.toLowerCase().replaceAll(String(name || "").toLowerCase(), "").replace(/[^a-z ]/g, "").replace(/\s+/g, " ").trim();
+
+// others: [{ name, content }]
+export function compareWithOthers(c, name, others) {
+    const errors = [];
+    const warnings = [];
+    const mine = wordRuns(c, [name]);
+    for (const o of mine.size ? others : []) {
+        const theirs = wordRuns(o.content, [o.name]);
+        const share = [...mine].filter((r) => theirs.has(r)).length / mine.size;
+        const text = `${Math.round(share * 100)}% of this text is the same as on the ${o.name} page`;
+        if (share >= COPY_STOP) errors.push(`${text}. Google can ignore pages like that. Write about what is special to ${name}.`);
+        else if (share >= COPY_WARN) warnings.push(`${text}. Say it in another way, or replace it with something only true for ${name}.`);
+        const titles = new Set([...o.content.sections.map((s) => s.heading), ...o.content.faqs.map((f) => f.q)].map((t) => bare(t, o.name)));
+        for (const t of [...c.sections.map((s) => s.heading), ...c.faqs.map((f) => f.q)]) {
+            if (bare(t, name) && titles.has(bare(t, name))) warnings.push(`"${t}" is also used for ${o.name}. Use a heading or question that fits only ${name}.`);
+        }
+    }
+    return { errors, warnings };
+}
+
 // errors stop publishing, warnings ask the admin to look. `known`: text the numbers may come from.
 export function checkContent(c, { name, known = "", visited = null } = {}) {
     const errors = [];
@@ -165,7 +205,8 @@ async function brandFacts(brand) {
     return { categories, families, names, known: [...every, ...families.map((f) => f.name), ...data.map((p) => p.name)].join(" ") };
 }
 
-export function buildPrompt({ label, facts }) {
+export function buildPrompt({ label, facts, others = [] }) {
+    const taken = others.slice(0, 12).map((o) => `- ${[o.content.intro.split(/(?<=[.?!])\s/)[0], ...o.content.sections.map((s) => s.heading), ...o.content.faqs.map((f) => f.q)].join(" | ")}`);
     const { categories, families, names } = facts;
     return `Write the brand information for "${label}" on BBM (www.bbm.business), a B2B wholesale marketplace in India. Readers are business buyers such as workshops, factories, dealers and resellers.
 
@@ -185,21 +226,23 @@ STEP 3. RULES
 - No advertising words: best, leading, trusted, premium, high-quality, world-class, wide range, one-stop.
 - Simple, clear Indian English in short sentences. No repeated sentences. Use the brand name naturally, not in every sentence.
 - Use the search words a buyer would type (product type, grade, size, use) where they fit naturally.
+- This page must not read like a template. If another brand name could be put in and a sentence would still be true, rewrite it or leave it out. Build the text around what is special in THIS product list: its exact types, grades, sizes, codes and the job they do.
+- Choose the headings, their order and the questions from this brand's products. Do not start with "${label} is a brand". Shorter and specific is better than long and general.
 - Plain text inside the values: no links, no citations, no markdown.
 
-STEP 4. ANSWER
+${taken.length ? `ALREADY USED ON OTHER BRAND PAGES. Do not reuse these openings, headings or questions, also not reworded:\n${taken.join("\n")}\n\n` : ""}STEP 4. ANSWER
 Reply with only this JSON, nothing before or after it:
 {
   "display_name": "${label}",
   "meta_title": "at most 58 characters, starts with the brand name, says what the products are, ends with | BBM",
   "meta_description": "120 to 155 characters: which products, for whom, and that buyers can compare wholesale prices and minimum order quantity on BBM",
-  "intro": "50 to 110 words. What the brand makes or is sold for, the main product types on BBM, and who uses them",
+  "intro": "50 to 110 words. Open with the most useful or most unusual thing about these products for a buyer, then what is available and who needs it",
   "website": "the brand's own website, or an empty string",
-  "sections": [{ "heading": "for example: ${label} product range, or How to choose a grade", "text": "40 to 110 words" }],
+  "sections": [{ "heading": "specific to these products", "text": "40 to 110 words" }],
   "facts": [{ "label": "for example Manufacturer, Country, Founded", "value": "short", "source": "full https address of the page that says so" }],
   "faqs": [{ "q": "a question a buyer really asks before ordering", "a": "20 to 60 words, answered from the product list or a source" }]
 }
-Use 2 or 3 sections, 0 to 6 facts and 3 or 4 faqs. If the brand has only one or two products, use 1 section and 2 faqs.
+Use 1 to 3 sections, 0 to 6 facts and 2 to 4 faqs: only as many as you have something real to say. If the brand has only one or two products, use 1 section and 2 faqs.
 In "display_name" only correct the capital letters. Check the character limits before you answer.`;
 }
 
@@ -248,11 +291,11 @@ export async function generateContent(key) {
     if (running.has(key)) throw httpError(409, "This brand is being generated already. Please wait a moment.");
     const job = (async () => {
         const brand = await findBrand(key);
-        const facts = await brandFacts(brand);
-        const { answer, visited } = await askAi(buildPrompt({ label: brand.label, facts }));
+        const [facts, others] = await Promise.all([brandFacts(brand), otherTexts(key)]);
+        const { answer, visited } = await askAi(buildPrompt({ label: brand.label, facts, others }));
         const content = cleanContent(answer);
         if (brandKey(content.display_name) !== key) content.display_name = brand.label;
-        return { content, ...checkContent(content, { name: brand.label, known: facts.known, visited }) };
+        return { content, ...checkAll(content, brand.label, facts, others, visited) };
     })();
     running.set(key, job);
     try { return await job; } finally { running.delete(key); }
@@ -277,6 +320,22 @@ async function readRow(key) {
     return data;
 }
 
+// The texts of all other brands, for comparing.
+async function otherTexts(key) {
+    const { data, error } = await db.from(TABLE).select("brand_key, live, draft").order("updated_at", { ascending: false }).limit(300);
+    if (error) throw error;
+    return data.filter((r) => r.brand_key !== key && (r.live || r.draft)).map((r) => {
+        const content = cleanContent(r.live || r.draft);
+        return { name: content.display_name || r.brand_key, content };
+    });
+}
+
+function checkAll(content, name, facts, others, visited = null) {
+    const a = checkContent(content, { name, known: facts.known, visited });
+    const b = compareWithOthers(content, name, others);
+    return { errors: [...a.errors, ...b.errors], warnings: [...b.warnings, ...a.warnings] };
+}
+
 const statusOf = (row) => (!row || (!row.live && !row.draft) ? "empty" : !row.live ? "draft" : row.draft ? "changed" : "live");
 
 export async function listBrands() {
@@ -295,26 +354,26 @@ export async function listBrands() {
 
 export async function getBrandContent(key) {
     const brand = await findBrand(key);
-    const [row, facts] = await Promise.all([readRow(key), brandFacts(brand)]);
+    const [row, facts, others] = await Promise.all([readRow(key), brandFacts(brand), otherTexts(key)]);
     const content = row?.draft || row?.live || null;
     return {
         brand: { key, name: brand.label, image: brand.brand_image, products: brand.item_count, path: brandPath(brand.brand_name) },
         status: statusOf(row), content, publishedAt: row?.published_at || null, updatedAt: row?.updated_at || null, updatedBy: row?.updated_by || null,
-        prompt: buildPrompt({ label: brand.label, facts }),
-        ...(content ? checkContent(content, { name: brand.label, known: facts.known }) : { errors: [], warnings: [] }),
+        prompt: buildPrompt({ label: brand.label, facts, others }),
+        ...(content ? checkAll(content, brand.label, facts, others) : { errors: [], warnings: [] }),
     };
 }
 
 // `text`: a pasted AI answer. `content`: the form.
 export async function checkInput(key, { text, content }) {
     const brand = await findBrand(key);
-    const facts = await brandFacts(brand);
+    const [facts, others] = await Promise.all([brandFacts(brand), otherTexts(key)]);
     const clean = cleanContent(text != null ? parseAnswer(text) : content);
     // An answer for another brand must never be saved under this one.
     if (text != null && clean.display_name && brandKey(clean.display_name) !== key) {
         throw httpError(422, `This answer is about "${clean.display_name}", but you have ${brand.label} open.`);
     }
-    return { content: clean, ...checkContent(clean, { name: brand.label, known: facts.known }) };
+    return { content: clean, ...checkAll(clean, brand.label, facts, others) };
 }
 
 export async function saveContent(key, { content, publish }, actor) {
