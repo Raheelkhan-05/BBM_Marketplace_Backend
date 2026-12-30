@@ -87,6 +87,11 @@ export function pageType(slug) {
 // Company and policy pages. The frontend prerenders each of these
 // (frontend/src/data/publicPages.js); keep the two lists in step.
 const COMPANY_PAGES = {
+    "/about": [
+        "About BBM Marketplace | Brand Brigade Marketing",
+        "BBM Marketplace (bbm.business) is a B2B marketplace from Brand Brigade Marketing Private Limited, Rajkot. What it does, who runs it and how to reach us.",
+    ],
+
     "/services": [
         "Our Services | BBM",
         "B2B strategic sourcing, brand marketing, export/import management, distribution and private label services from Brand Brigade Marketing Private Limited.",
@@ -149,8 +154,8 @@ const STATIC_DEFAULTS = {
     ...COMPANY_PAGES,
 
     "/": [
-        "BBM – Wholesale Marketplace for Verified Sellers",
-        "Compare wholesale prices, MOQs and delivery from verified sellers across India. Buy or sell on BBM.",
+        "BBM Marketplace: B2B Wholesale Marketplace in India",
+        "Compare wholesale prices, MOQ and delivery from sellers across India on BBM Marketplace, the B2B marketplace by Brand Brigade Marketing, Rajkot.",
     ],
 
     "/brands": [

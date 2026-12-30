@@ -85,7 +85,7 @@ function page({ crumbs = [], h1, intro, sections }) {
         intro ? `<p>${esc(intro)}</p>` : "",
         ...sections,
         `<nav aria-label="More on BBM">${list([
-            link("/home", "All products"), link("/brands", "All brands"), link("/sellers", "All sellers"),
+            link("/home", "All products"), link("/brands", "All brands"), link("/sellers", "All sellers"), link("/about", "About BBM Marketplace"),
             link("/buy", "Buying on BBM"), link("/sell/details", "Selling on BBM"), link("/contact", "Contact"),
         ])}</nav>`,
         `</main>`,
@@ -96,6 +96,34 @@ const crumbsLd = (site, crumbs) => ({
     "@context": "https://schema.org",
     "@type": "BreadcrumbList",
     itemListElement: crumbs.map(([name, href], i) => ({ "@type": "ListItem", position: i + 1, name, item: site + href })),
+});
+
+// Who runs this website, for search engines only. BBM Marketplace is a product of the company Brand Brigade Marketing
+// Private Limited, so it is its own entry with the company as parent. The About page sends the same two with the same
+// @id (frontend/src/data/publicPages.js, aboutLd; facts from frontend/src/config/company.js). Keep them in step.
+const companyLd = (site) => ({
+    "@context": "https://schema.org",
+    "@graph": [
+        {
+            "@type": "WebSite", "@id": `${site}/#website`, url: `${site}/`,
+            name: "BBM Marketplace", alternateName: ["BBM", "bbm.business"], publisher: { "@id": `${site}/#marketplace` },
+        },
+        {
+            "@type": "OnlineBusiness", "@id": `${site}/#marketplace`, url: `${site}/`,
+            name: "BBM Marketplace", alternateName: "BBM", logo: `${site}/Logo_New.png`,
+            description: "Online B2B marketplace in India where businesses compare sellers and buy and sell in wholesale quantities.",
+            parentOrganization: { "@id": `${site}/#company` },
+        },
+        {
+            "@type": "Organization", "@id": `${site}/#company`, url: "https://www.bbmpvtltd.com/",
+            name: "Brand Brigade Marketing", legalName: "Brand Brigade Marketing Private Limited", foundingDate: "2017",
+            email: "communication@bbmpvtltd.com", telephone: "+919537284774",
+            address: {
+                "@type": "PostalAddress", streetAddress: "Shivshakti Auto Maninagar, Greenland, Kuvadva Road",
+                addressLocality: "Rajkot", addressRegion: "Gujarat", postalCode: "360003", addressCountry: "IN",
+            },
+        },
+    ],
 });
 
 const listLd = (site, name, rows) => ({
@@ -182,7 +210,7 @@ export function renderHome({ site, intro, items, brands, sellers, categories, sh
     }))}`);
     return result(
         page({
-            h1: "BBM – Wholesale marketplace for verified sellers", intro,
+            h1: "BBM Marketplace, the B2B wholesale marketplace in India", intro,
             sections: [
                 categories.length ? `<h2>Categories</h2>${list(categories.map((c) => esc([c.name, (c.subcategories || []).map((x) => x.name).join(", ")].filter(Boolean).join(": "))))}` : "",
                 bRows.length ? `<h2>Brands</h2>${list(bRows.map(rowHtml))}` : "",
@@ -191,7 +219,7 @@ export function renderHome({ site, intro, items, brands, sellers, categories, sh
                 rows.length ? `<h2>All products and wholesale prices</h2>\n${feedHtml(rows)}` : "",
             ],
         }),
-        [rows.length && listLd(site, "Wholesale products on BBM", rows)]
+        [companyLd(site), rows.length && listLd(site, "Wholesale products on BBM", rows)]
     );
 }
 
