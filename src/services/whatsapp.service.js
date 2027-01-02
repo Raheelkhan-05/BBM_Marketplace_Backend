@@ -731,10 +731,12 @@ export async function sendSalesChatWhatsApp({ to, name, kind, customer, product,
 }
 
 // Seller wallet: kind = "stopped" (listings stopped) | "resumed" (listings live again) | "topup" (money added)
+// | "low" (still live, but the balance is running out)
 // balance / amount are ready-made money texts, or null when they should not be shown.
-export async function sendWalletWhatsApp({ to, name, kind, balance, amount, unpaid = false, stillStopped = false, link }) {
+export async function sendWalletWhatsApp({ to, name, kind, balance, amount, unpaid = false, stillStopped = false, low = false, link }) {
     const added = amount ? `${bold(amount)} has been added to your wallet.` : null;
     const now = balance ? `Your wallet balance is now ${bold(balance)}.` : null;
+    const soon = "Your balance is low. Please top up soon, so your listings do not stop.";
     const topUp = `${unpaid ? "Pay the amount due" : "Top up your wallet"} to start all your listings again:`;
     const body = kind === "stopped"
         ? [
@@ -742,10 +744,12 @@ export async function sendWalletWhatsApp({ to, name, kind, balance, amount, unpa
             "All your listings are stopped on BBM, and buyers cannot place new orders with you.",
             "", topUp,
         ]
-        : kind === "resumed"
-            ? [added, now, "Your listings are showing to buyers again, and you can receive new orders.", "", "Open your wallet:"]
-            : [added, now, stillStopped ? "This is not enough yet, so your listings are still stopped." : null, "", stillStopped ? topUp : "Open your wallet:"];
-    const head = kind === "stopped" ? "YOUR LISTINGS ARE STOPPED" : kind === "resumed" ? "YOUR LISTINGS ARE LIVE AGAIN" : "WALLET TOP-UP RECEIVED";
+        : kind === "low"
+            ? [`Your wallet balance is ${bold(balance)}.`, "If it runs out, all your listings will stop on BBM and buyers cannot place new orders with you.", "", "Top up your wallet to keep your listings live:"]
+            : kind === "resumed"
+                ? [added, now, "Your listings are showing to buyers again, and you can receive new orders.", low ? soon : null, "", "Open your wallet:"]
+                : [added, now, stillStopped ? "This is not enough yet, so your listings are still stopped." : low ? soon : null, "", stillStopped ? topUp : "Open your wallet:"];
+    const head = kind === "stopped" ? "YOUR LISTINGS ARE STOPPED" : kind === "resumed" ? "YOUR LISTINGS ARE LIVE AGAIN" : kind === "low" ? "YOUR WALLET BALANCE IS LOW" : "WALLET TOP-UP RECEIVED";
     const message = join([bold(head), "", `Hello ${clean(name) || "there"},`, "", ...body, clean(link), "", sign()]);
     return sendWhatsAppText({ to, message, kind: `wallet_${kind}` });
 }
