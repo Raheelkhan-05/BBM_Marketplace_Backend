@@ -56,21 +56,32 @@ async function namesOf(ids) {
 }
 
 // rows -> DTOs for a given viewer. `owner` = the seller of these listings.
-async function hydrate(rows, { viewerId, owner }) {
+// viewerId = the company, actorId = the person signed in: a teammate's message shows their name, not "You".
+async function hydrate(rows, { viewerId, actorId = viewerId, owner }) {
     if (!rows.length) return [];
     const ids = rows.map((r) => r.id);
     const { data: replies, error } = await db.from("product_question_replies")
-        .select("id, question_id, author_role, author_user_id, parent_id, client_id, body, created_at")
+        .select("id, question_id, author_role, author_id, author_user_id, parent_id, client_id, body, created_at")
         .in("question_id", ids).order("created_at", { ascending: true });
     if (error) throw error;
 
+    const viewer = viewerId ? String(viewerId) : null;
+    const me = actorId ? String(actorId) : viewer;
+    // The person who wrote it (older rows only know the company).
+    const askedBy = (q) => String(q.asked_by || q.buyer_id);
+    const writtenBy = (r) => (r.author_id || r.author_user_id ? String(r.author_id || r.author_user_id) : null);
+
+    // Real names are only for the seller, and for the viewer's own team.
     const names = owner
-        ? await namesOf([...rows.map((r) => r.buyer_id), ...(replies || []).filter((r) => r.author_role === "buyer").map((r) => r.author_user_id)])
-        : new Map();
+        ? await namesOf([...rows.map(askedBy), ...(replies || []).map(writtenBy)])
+        : viewer ? await namesOf([
+            ...rows.filter((q) => String(q.buyer_id) === viewer).map(askedBy),
+            ...(replies || []).filter((r) => r.author_role === "buyer" && String(r.author_user_id) === viewer).map(writtenBy),
+        ].filter((id) => id !== me)) : new Map();
+    const youOr = (id) => (!id || id === me ? "You" : names.get(id) || "You");
 
     const by = new Map();
     (replies || []).forEach((r) => { if (!by.has(r.question_id)) by.set(r.question_id, []); by.get(r.question_id).push(r); });
-    const viewer = viewerId ? String(viewerId) : null;
 
     return rows.map((q) => {
         const mine = !owner && !!viewer && String(q.buyer_id) === viewer;
@@ -93,7 +104,9 @@ async function hydrate(rows, { viewerId, owner }) {
                 id: r.id, role: r.author_role, body: r.body, createdAt: r.created_at, parentId: r.parent_id || null,
                 mine: owner ? seller : !seller && !!viewer && uid === viewer,
                 isAsker: !seller && uid === asker,
-                authorName: seller ? (owner ? "You" : "Seller") : owner ? (names.get(uid) || "Buyer") : labelFor(uid),
+                authorName: seller ? (owner ? youOr(writtenBy(r)) : "Seller")
+                    : owner ? (names.get(writtenBy(r) || askedBy(q)) || "Buyer")
+                        : viewer && uid === viewer ? youOr(writtenBy(r) || askedBy(q)) : labelFor(uid),
                 ...(!owner && !seller && viewer && uid === viewer && r.client_id ? { clientId: r.client_id } : {}),
             };
         });
@@ -105,7 +118,7 @@ async function hydrate(rows, { viewerId, owner }) {
             commentable: !!q.answered_at && !q.is_hidden,   // any signed-in buyer may add a comment
             mine,
             ...(mine && q.client_id ? { clientId: q.client_id } : {}),
-            ...(owner ? { hidden: !!q.is_hidden, askerName: names.get(asker) || "Buyer" } : {}),
+            ...(owner ? { hidden: !!q.is_hidden, askerName: names.get(askedBy(q)) || "Buyer" } : mine ? { askerName: youOr(askedBy(q)) } : {}),
             replies: list,
         };
     });
@@ -143,7 +156,7 @@ export async function listQuestions(req, res) {
         }
         const { data, error } = await q;
         if (error) throw error;
-        res.json({ success: true, role: owner ? "owner" : viewerId ? "buyer" : "guest", items: await hydrate(data || [], { viewerId, owner }) });
+        res.json({ success: true, role: owner ? "owner" : viewerId ? "buyer" : "guest", items: await hydrate(data || [], { viewerId, actorId: req.actor?.id, owner }) });
     } catch (e) { oops(res, e, "listQuestions"); }
 }
 
@@ -161,7 +174,7 @@ export async function postQuestion(req, res) {
         const clientId = clientIdOf(req.body?.clientId);
         if (clientId) {
             const { data: dup } = await db.from("product_questions").select("*").eq("buyer_id", viewerId).eq("client_id", clientId).maybeSingle();
-            if (dup) { const [item] = await hydrate([dup], { viewerId, owner: false }); return res.json({ success: true, item, duplicate: true }); }
+            if (dup) { const [item] = await hydrate([dup], { viewerId, actorId: req.actor?.id, owner: false }); return res.json({ success: true, item, duplicate: true }); }
         }
 
         const since = new Date(Date.now() - 864e5).toISOString();
@@ -183,13 +196,13 @@ export async function postQuestion(req, res) {
             // Two retries raced each other: the unique index let one through. Return that one.
             if (error.code === "23505" && clientId) {
                 const { data: dup } = await db.from("product_questions").select("*").eq("buyer_id", viewerId).eq("client_id", clientId).maybeSingle();
-                if (dup) { const [item] = await hydrate([dup], { viewerId, owner: false }); return res.json({ success: true, item, duplicate: true }); }
+                if (dup) { const [item] = await hydrate([dup], { viewerId, actorId: req.actor?.id, owner: false }); return res.json({ success: true, item, duplicate: true }); }
             }
             throw error;
         }
 
         if (!muted) void notifyNewQuestion({ question: row, listing: sub }).catch((e) => console.error("[product qa] notify failed:", e?.message || e));
-        const [item] = await hydrate([row], { viewerId, owner: false });
+        const [item] = await hydrate([row], { viewerId, actorId: req.actor?.id, owner: false });
         res.json({ success: true, item });
     } catch (e) { oops(res, e, "postQuestion"); }
 }
@@ -325,7 +338,7 @@ export async function listInbox(req, res) {
         if (error) throw error;
         const rows = data || [];
         const page = rows.slice(0, INBOX_PAGE);
-        const dtos = await hydrate(page, { viewerId: String(req.user.id), owner: true });
+        const dtos = await hydrate(page, { viewerId: String(req.user.id), actorId: req.actor?.id, owner: true });
         res.json({
             success: true, pending: pend.count || 0, hasMore: rows.length > INBOX_PAGE,
             items: dtos.map((d, i) => ({

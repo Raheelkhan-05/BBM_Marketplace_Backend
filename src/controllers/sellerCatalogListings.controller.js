@@ -983,7 +983,7 @@ export async function updateSubmission(req, res) {
         priceBasis: body.priceBasis ?? existing.price_basis,
         gstInclusive: body.gstInclusive ?? existing.gst_inclusive_input,
         freightIncluded: body.freightIncluded ?? existing.freight_included,
-        validityHours: body.validityHours ?? existing.validity_hours,
+        validityHours: body.validityHours ?? resolveValidityHours(existing.validity_hours),
         // undefined = the editor didn't touch it: stored percent stays as it is
         marketingCommissionPercent: body.marketingCommissionPercent == null ? undefined : parseCommission(body.marketingCommissionPercent),
 
@@ -1200,6 +1200,13 @@ export async function refreshSubmission(req, res) {
     } catch (e) {
         console.error("[sellerListings] early renewal failed:", e?.message || e);
         return res.status(500).json({ success: false, message: "Couldn't refresh this listing. Please try again." });
+    }
+
+    // A saved period that is no longer offered (the old "1 min") renews for the default period instead.
+    if (hours == null) {
+        const { data: saved } = await supabaseAdmin.from("seller_product_submissions")
+            .select("validity_hours").eq("id", id).eq("seller_id", sellerId).maybeSingle();
+        if (saved?.validity_hours != null) hours = resolveValidityHours(saved.validity_hours);
     }
 
     const { data, error } = await supabaseAdmin.rpc("refresh_listing_validity", {

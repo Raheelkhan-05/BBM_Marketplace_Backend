@@ -11,7 +11,7 @@ import { resolveSellerByGstin } from "../services/stagedListings.service.js";
 import { sellerOwnerIds } from "../services/adminSellerKeys.js";
 import { publishListingChange } from "../services/listingRealtime.service.js";
 import { notifySellerSubmissionsChanged } from "../services/notifications.service.js";
-import { isValidValidityHours } from "../../shared/listingValidity.js";
+import { isValidValidityHours, DEFAULT_VALIDITY_HOURS, VALIDITY_OPTIONS } from "../../shared/listingValidity.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_IDS = 1000;
@@ -54,6 +54,15 @@ export async function renewListingsBulk(req, res) {
 
         const owners = await sellerOwnerIds(r);
         if (!owners.length) return res.status(409).json({ success: false, message: "Could not identify this seller." });
+
+        // Saved periods that are no longer offered (the old "1 min") become the default period first.
+        if (override == null) {
+            const { error: fixErr } = await supabaseAdmin.from("seller_product_submissions")
+                .update({ validity_hours: DEFAULT_VALIDITY_HOURS })
+                .in("seller_id", owners).eq("review_status", "approved").is("deleted_at", null)
+                .lt("validity_hours", VALIDITY_OPTIONS[0].hours);
+            if (fixErr) throw fixErr;
+        }
 
         const { data, error } = await supabaseAdmin.rpc("admin_bulk_refresh_listings", {
             p_owner_ids: owners, p_ids: ids, p_validity_hours: override,

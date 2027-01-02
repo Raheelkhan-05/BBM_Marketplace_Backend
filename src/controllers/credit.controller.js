@@ -262,12 +262,21 @@ export async function listCreditHistory(req, res) {
 
     const sellerIds = [...new Set(rows.filter((r) => r.buyer_id === myId).map((r) => r.seller_id))];
     const buyerIds = [...new Set(rows.filter((r) => r.seller_user_id === myId).map((r) => r.buyer_id))];
-    const [sellerRes, buyerMap] = await Promise.all([
+    // Who on our own side did it: "You", or the teammate's name.
+    const meId = req.actor?.id || myId;
+    const mateIds = [...new Set(rows
+        .filter((r) => r.actor_role === (r.buyer_id === myId ? "buyer" : "seller") && r.actor_id && r.actor_id !== meId)
+        .map((r) => r.actor_id))];
+    const [sellerRes, buyerMap, mateRes] = await Promise.all([
         sellerIds.length
             ? supabase.from("seller_profiles").select("id, display_name").in("id", sellerIds)
             : Promise.resolve({ data: [] }),
         getBuyerInfoMap(buyerIds),
+        mateIds.length
+            ? supabase.from("profiles").select("id, name").in("id", mateIds)
+            : Promise.resolve({ data: [] }),
     ]);
+    const mateName = new Map((mateRes.data || []).map((p) => [p.id, p.name]));
     const sellerName = new Map((sellerRes.data || []).map((s) => [s.id, s.display_name]));
 
     const events = rows.map((r) => {
@@ -280,7 +289,8 @@ export async function listCreditHistory(req, res) {
             creditId: r.credit_id,
             eventType: r.event_type,
             actorRole: r.actor_role,
-            actorIsMe: r.actor_id === myId,
+            actorIsMe: r.actor_role === myRole, // our side (any team member)
+            actorName: r.actor_role === myRole && r.actor_id !== meId ? (mateName.get(r.actor_id) || "Your team") : null,
             myRole,
             creditLimit: r.credit_limit == null ? null : Number(r.credit_limit),
             counterpartName,
@@ -431,7 +441,7 @@ export async function grantCredit(req, res) {
 
     await trackCreditEvent({
         creditId, buyerId, sellerId: sp.id, sellerUserId: req.user.id,
-        actorId: req.user.id, actorRole: "seller", eventType: "approved", creditLimit: limit,
+        actorId: req.actor?.id || req.user.id, actorRole: "seller", eventType: "approved", creditLimit: limit,
     });
 
     res.json({ success: true, creditId, status: "approved" });
@@ -512,7 +522,7 @@ export async function requestCredit(req, res) {
 
     await trackCreditEvent({
         creditId: row.credit_id, buyerId: req.user.id, sellerId, sellerUserId,
-        actorId: req.user.id, actorRole: "buyer", eventType: "requested",
+        actorId: req.actor?.id || req.user.id, actorRole: "buyer", eventType: "requested",
     });
 
     res.json({ success: true, creditId: row.credit_id, conversationId: convId });
@@ -582,7 +592,7 @@ export async function requestCreditIncrease(req, res) {
 
     await trackCreditEvent({
         creditId: credit.id, buyerId: credit.buyer_id, sellerId: credit.seller_id, sellerUserId: sellerProfile.user_id,
-        actorId: req.user.id, actorRole: "buyer", eventType: "limit_increase_requested",
+        actorId: req.actor?.id || req.user.id, actorRole: "buyer", eventType: "limit_increase_requested",
     });
 
     res.json({ success: true, conversationId: credit.conversation_id });
@@ -622,7 +632,7 @@ export async function decideCredit(req, res) {
 
     await trackCreditEvent({
         creditId: credit.id, buyerId: credit.buyer_id, sellerId: credit.seller_id, sellerUserId: req.user.id,
-        actorId: req.user.id, actorRole: "seller", eventType: decision, creditLimit: limit,
+        actorId: req.actor?.id || req.user.id, actorRole: "seller", eventType: decision, creditLimit: limit,
     });
 
     res.json({ success: true, status: credit.status });
@@ -654,7 +664,7 @@ export async function toggleCredit(req, res) {
     if (credit) {
         await trackCreditEvent({
             creditId: credit.id, buyerId, sellerId: sp.id, sellerUserId: req.user.id,
-            actorId: req.user.id, actorRole: "seller", eventType: enabled ? "enabled" : "revoked",
+            actorId: req.actor?.id || req.user.id, actorRole: "seller", eventType: enabled ? "enabled" : "revoked",
         });
     }
 
@@ -707,7 +717,7 @@ export async function updateCreditLimit(req, res) {
 
     await trackCreditEvent({
         creditId: credit.id, buyerId: credit.buyer_id, sellerId: credit.seller_id, sellerUserId: req.user.id,
-        actorId: req.user.id, actorRole: "seller", eventType: "limit_updated", creditLimit: Number(newLimit),
+        actorId: req.actor?.id || req.user.id, actorRole: "seller", eventType: "limit_updated", creditLimit: Number(newLimit),
     });
 
     res.json({ success: true, credit });
@@ -760,7 +770,7 @@ export async function declineCreditIncrease(req, res) {
 
     await trackCreditEvent({
         creditId: credit.id, buyerId: credit.buyer_id, sellerId: credit.seller_id, sellerUserId: req.user.id,
-        actorId: req.user.id, actorRole: "seller", eventType: "limit_increase_declined",
+        actorId: req.actor?.id || req.user.id, actorRole: "seller", eventType: "limit_increase_declined",
     });
 
     res.json({ success: true, credit: updated });

@@ -335,7 +335,7 @@ export async function sellerRespondToDispute(req, res) {
     if (error) return res.status(500).json({ success: false, message: "Couldn't save your response." });
 
     await supabase.from("order_dispute_events").insert({
-        dispute_id: dispute.id, order_id: orderId, actor_role: "seller", actor_user_id: req.user.id,
+        dispute_id: dispute.id, order_id: orderId, actor_role: "seller", actor_user_id: req.actor?.id || req.user.id,
         event_type: "seller_responded", note: response, meta: { evidence_count: evidence.length },
     });
 

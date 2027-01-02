@@ -1,13 +1,17 @@
 import { supabaseAdmin } from "../config/supabase.js";
 import { getIO } from "../socket/io.js";
+import { resolveCompanyId, resolveCompanyIds } from "../services/team.service.js";
 
 const COOLDOWN_MS = 2 * 60 * 1000;
+
+// A request belongs to the person who raised it (owner or team member), so BBM calls back the right one.
+const personOf = (req) => req.actor?.id || req.user.id;
 
 export async function getMyHelpStatus(req, res) {
     const { data, error } = await supabaseAdmin
         .from("help_requests")
         .select("id, status, triggered_at, acknowledged_at, resolved_at, resolution_notes, user_notified_at")
-        .eq("user_id", req.user.id)
+        .eq("user_id", personOf(req))
         .order("created_at", { ascending: false })
         .limit(1).maybeSingle();
 
@@ -31,12 +35,12 @@ export async function getMyHelpStatus(req, res) {
 export async function markResolutionSeen(req, res) {
     await supabaseAdmin.from("help_requests")
         .update({ user_notified_at: new Date().toISOString() })
-        .eq("id", req.params.id).eq("user_id", req.user.id);
+        .eq("id", req.params.id).eq("user_id", personOf(req));
     return res.json({ success: true });
 }
 
 export async function createHelpRequest(req, res) {
-    const userId = req.user.id;
+    const userId = personOf(req);
 
     const { data: existingActive } = await supabaseAdmin
         .from("help_requests").select("id, status, triggered_at")
@@ -79,7 +83,7 @@ export async function createHelpRequest(req, res) {
     const { data: profile } = await supabaseAdmin
         .from("profiles").select("name, phone, email").eq("id", userId).single();
     const { data: biz } = await supabaseAdmin
-        .from("business_profiles").select("display_name, trade_name").eq("user_id", userId).maybeSingle();
+        .from("business_profiles").select("display_name, trade_name").eq("user_id", await resolveCompanyId(userId)).maybeSingle();
 
     getIO()?.to("admins").emit("help_request:new", {
         id: inserted.id, userId,
@@ -114,7 +118,7 @@ export async function adminAcknowledgeHelpRequest(req, res) {
     if (error) return res.status(500).json({ success: false, message: "Couldn't acknowledge." });
     if (!updated) return res.status(409).json({ success: false, message: "Already acknowledged or resolved." });
 
-    getIO()?.to(`user:${updated.user_id}`).emit("help_request:acknowledged", { id: updated.id });
+    getIO()?.to(`user:${updated.user_id}`).emit("help_request:acknowledged", { id: updated.id, userId: updated.user_id });
     return res.json({ success: true, request: updated });
 }
 
@@ -137,7 +141,7 @@ export async function adminResolveHelpRequest(req, res) {
     if (!updated) return res.status(409).json({ success: false, message: "This request was already resolved." });
 
     getIO()?.to(`user:${updated.user_id}`).emit("help_request:resolved", {
-        id: updated.id, resolvedAt: updated.resolved_at, notes: updated.resolution_notes,
+        id: updated.id, userId: updated.user_id, resolvedAt: updated.resolved_at, notes: updated.resolution_notes,
     });
     return res.json({ success: true, request: updated });
 }
@@ -158,9 +162,12 @@ export async function adminListHelpRequests(req, res) {
     const userIds = [...new Set((data || []).map((r) => r.user_id))];
     let companyByUser = {};
     if (userIds.length) {
+        // team members: the name of the company they work for
+        const companyOf = await resolveCompanyIds(userIds).catch(() => new Map(userIds.map((id) => [id, id])));
         const { data: bizRows } = await supabaseAdmin
-            .from("business_profiles").select("user_id, display_name, trade_name").in("user_id", userIds);
-        companyByUser = Object.fromEntries((bizRows || []).map((b) => [b.user_id, b.display_name || b.trade_name || null]));
+            .from("business_profiles").select("user_id, display_name, trade_name").in("user_id", [...new Set(companyOf.values())]);
+        const nameByCompany = new Map((bizRows || []).map((b) => [b.user_id, b.display_name || b.trade_name || null]));
+        companyByUser = Object.fromEntries(userIds.map((id) => [id, nameByCompany.get(companyOf.get(id)) || null]));
     }
 
     const requests = (data || []).map((r) => ({ ...r, company_name: companyByUser[r.user_id] || null }));

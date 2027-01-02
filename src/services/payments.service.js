@@ -180,14 +180,15 @@ async function repriceForPayment({ purpose, userId, targetId, expectedTotal }) {
 }
 
 // purpose: 'order' | 'order_group' | 'wallet_topup'
+// userId = the company account; payerId = the team member who is paying (their name and contact go to the gateway).
 // Reprices first; final guard after the attempt row is created.
-export async function createCheckout({ purpose, userId, targetId, amountPaise = null, expectedTotal = null }) {
+export async function createCheckout({ purpose, userId, payerId = null, targetId, amountPaise = null, expectedTotal = null }) {
     assertJiopayConfigured();
 
     // Starts now and runs alongside everything below. The async wrapper makes sure the query
     // actually fires (Supabase builders only run when awaited).
     const profilePromise = (async () =>
-        supabase.from("profiles").select("name, email, phone").eq("id", userId).maybeSingle())();
+        supabase.from("profiles").select("id, name, email, phone").in("id", [...new Set([payerId || userId, userId])]))();
 
     let expectedPaise = null;
     if (purpose === "order" || purpose === "order_group") {
@@ -233,13 +234,15 @@ export async function createCheckout({ purpose, userId, targetId, amountPaise = 
             { previousTotal: expectedPaise / 100, currentTotal: paise / 100, direction: paise > expectedPaise ? "up" : "down" });
     }
 
-    const { data: profile } = await profilePromise;
+    const { data: people } = await profilePromise;
+    const company = (people || []).find((p) => p.id === userId);
+    const payer = (people || []).find((p) => p.id === payerId) || company;
 
     let init;
     try {
         init = await initiateSale({
             merchantTxnNo: ref, amountPaise: paise,
-            email: profile?.email, mobile: profile?.phone, name: profile?.name,
+            email: payer?.email || company?.email, mobile: payer?.phone || company?.phone, name: payer?.name || company?.name,
         });
     } catch (e) {
         console.error("[payments] initiateSale failed:", ref, e?.code || "", e?.message || e);

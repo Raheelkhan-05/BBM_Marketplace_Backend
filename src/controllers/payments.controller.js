@@ -31,7 +31,7 @@ export async function checkoutOrder(req, res) {
     try {
         const { orderId } = req.params;
         if (!UUID_RE.test(orderId)) return res.status(400).json({ success: false, message: "Invalid order." });
-        const out = await createCheckout({ purpose: "order", userId: req.user.id, expectedTotal: parseExpectedTotal(req.body?.expectedTotal), targetId: orderId });
+        const out = await createCheckout({ purpose: "order", userId: req.user.id, payerId: req.actor?.id, expectedTotal: parseExpectedTotal(req.body?.expectedTotal), targetId: orderId });
         res.json({ success: true, ref: out.ref, redirectUrl: out.redirectUrl });
     } catch (e) { fail(res, e, "checkoutOrder"); }
 }
@@ -41,7 +41,7 @@ export async function checkoutGroup(req, res) {
     try {
         const { groupId } = req.params;
         if (!UUID_RE.test(groupId)) return res.status(400).json({ success: false, message: "Invalid order." });
-        const out = await createCheckout({ purpose: "order_group", userId: req.user.id, expectedTotal: parseExpectedTotal(req.body?.expectedTotal), targetId: groupId });
+        const out = await createCheckout({ purpose: "order_group", userId: req.user.id, payerId: req.actor?.id, expectedTotal: parseExpectedTotal(req.body?.expectedTotal), targetId: groupId });
         res.json({ success: true, ref: out.ref, redirectUrl: out.redirectUrl });
     } catch (e) { fail(res, e, "checkoutGroup"); }
 }
@@ -54,7 +54,7 @@ export async function checkoutWallet(req, res) {
             return res.status(400).json({ success: false, message: "Enter a valid amount between ₹1 and ₹10,00,000." });
         }
         if (!req.sellerId) return res.status(403).json({ success: false, message: "Seller account not found." });
-        const out = await createCheckout({ purpose: "wallet_topup", userId: req.user.id, targetId: req.sellerId, amountPaise });
+        const out = await createCheckout({ purpose: "wallet_topup", userId: req.user.id, payerId: req.actor?.id, targetId: req.sellerId, amountPaise });
         res.json({ success: true, ref: out.ref, redirectUrl: out.redirectUrl });
     } catch (e) { fail(res, e, "checkoutWallet"); }
 }

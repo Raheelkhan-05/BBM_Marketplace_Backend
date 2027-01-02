@@ -2,7 +2,6 @@
 export const HOUR_MS = 3600000;
 
 export const VALIDITY_OPTIONS = [
-    { hours: 0.01, label: "1 min" },
     { hours: 24, label: "24 hours" },
     { hours: 48, label: "48 hours" },
     { hours: 72, label: "3 days" },
