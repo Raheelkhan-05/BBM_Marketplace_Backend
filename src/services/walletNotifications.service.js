@@ -1,7 +1,7 @@
 // services/walletNotifications.service.js
 //
 // The seller's wallet WhatsApp messages:
-//   low     -> still fine, but the balance is running out (the same 25% rule as the seller dashboard)
+//   low     -> still fine, but the balance is running out (LOW_BALANCE rupees or less, the same as the wallet page)
 //   stopped -> the wallet got blocked, so the listings are hidden and no new orders come in (once per blocked spell)
 //   resumed -> the wallet is fine again after such a warning
 //   topup   -> money was added (joined with "resumed" when both happen together)
@@ -13,6 +13,8 @@ import { supabase } from "../config/supabase.js";
 import { sendWalletWhatsApp } from "./whatsapp.service.js";
 
 const WALLET_URL = `${(process.env.FRONTEND_URL || "https://www.bbm.business").trim().replace(/\/+$/, "")}/sell/wallet`;
+// One amount for every seller. Keep it the same as src/utils/walletLow.js in frontend.
+const LOW_BALANCE = 250;
 const warnedHere = new Set(); // used only if the column is missing, so a seller is never warned again and again
 
 const money = (n) => `${n < 0 ? "-" : ""}₹${Math.abs(n).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
@@ -60,12 +62,11 @@ export async function notifyIfWalletJustBlocked({ sellerId, sellerUserId, topUp 
         // In monthly billing the number is what the seller owes, not a balance, so it is not shown as one.
         const monthly = wallet.billing_mode === "monthly";
         const balance = Number(wallet.balance_due);
-        const limit = Number(wallet.threshold_amount) || 0;
-        const low = !blocked && !monthly && wallet.balance_due != null && limit > 0 && balance <= limit * 0.25;
-        // Cleared by a top-up or a clearly better balance, not by small ups and downs around the 25%.
+        const low = !blocked && !monthly && wallet.balance_due != null && balance <= LOW_BALANCE;
+        // Cleared by a top-up or a clearly better balance, not by small ups and downs.
         let lowNow = false;
         if (low) lowNow = await setLowTold(sellerId, true);
-        else if (!blocked && !monthly && (added || balance > limit * 0.5)) await setLowTold(sellerId, false);
+        else if (!blocked && !monthly && (added || balance > LOW_BALANCE * 2)) await setLowTold(sellerId, false);
         if (!changed && !added && !lowNow) return;
 
         const owner = await ownerOf(sellerId, sellerUserId);
