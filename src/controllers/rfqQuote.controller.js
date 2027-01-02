@@ -2,7 +2,7 @@
 import { supabase } from "../config/supabase.js";
 import { isUuid } from "../services/rfqValidation.js";
 import { isMatch } from "../services/rfqQuoteMatch.js";
-import { notifyUser } from "../services/notifications.service.js";
+import { notifyBuyerNewQuote } from "../services/rfqNotify.js";
 import { emitRfqQuotesChanged } from "../services/rfqRealtime.js";
 import { sameUnit, customSalePrice, quoteToDto, fetchActiveQuotes, fetchMyQuotes } from "../services/rfqQuotes.service.js";
 import {
@@ -310,16 +310,7 @@ export async function submitQuote(req, res) {
         }
 
         const isUpdate = !!existing && existing.status === "active";
-        if (!isUpdate) {
-            try {
-                await notifyUser(enquiry.buyer_id, {
-                    type: "rfq_quote",
-                    title: "New quote on your price list",
-                    body: `${sp?.display_name || "A supplier"} sent a quote for ${enquiry.product_name}.`,
-                    link: "/buy/rfq",
-                });
-            } catch { /* best effort */ }
-        }
+        if (!isUpdate) void notifyBuyerNewQuote(enquiry.buyer_id, { seller: sp?.display_name, name: enquiry.product_name });
         emitRfqQuotesChanged([enquiry.buyer_id, sellerId, req.user.id], { enquiryId: enquiry.id });
 
         res.json({

@@ -7,7 +7,7 @@
 // - broadcastBannersChanged(): tells connected clients to refetch
 
 import { supabaseAdmin } from "../config/supabase.js";
-import { notifyUser } from "./notifications.service.js";
+import { notifyUser } from "./realtimeBroadcast.js"; // returns the saved row, or null on failure
 import { getIO } from "../socket/io.js";
 import { BANNER_BUCKET, SHAPES, isShape } from "./bannerImages.service.js";
 
@@ -235,6 +235,17 @@ async function getAdminUserIds() {
     return (data || []).map((r) => r.id);
 }
 
+// A group that already got its banner in the meantime needs no reminder.
+async function withoutBanner(groups) {
+    const have = new Set();
+    for (const part of chunk(groups.map((g) => g.group_id), 200)) {
+        const { data, error } = await supabaseAdmin.from("group_banners").select("group_id").in("group_id", part);
+        if (error) throw new Error(error.message);
+        (data || []).forEach((r) => have.add(String(r.group_id)));
+    }
+    return groups.filter((g) => !have.has(String(g.group_id)));
+}
+
 // Returns how many notifications were actually saved (notifyUser returns null on failure instead of throwing).
 async function notifyAdminsOfNewGroups(groups) {
     const adminIds = await getAdminUserIds();
@@ -340,7 +351,8 @@ export function scanCatalogGroups({ force = false } = {}) {
         } else if (claimed?.length) {
             let saved = 0;
             try {
-                saved = await notifyAdminsOfNewGroups(claimed);
+                const open = await withoutBanner(claimed);
+                saved = open.length ? await notifyAdminsOfNewGroups(open) : claimed.length;
             } catch (e) {
                 console.error("[group-banners] admin notification failed:", e?.message);
             }

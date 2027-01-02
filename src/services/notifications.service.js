@@ -46,7 +46,8 @@ export async function notifyUser({ userId, type, title, body, link, email, email
     }
 }
 
-export async function notifyAdmins({ type, title, body, link, emailSubject, emailHtml }) {
+// Some callers pass the text as `message`: accept both, so it is never saved empty.
+export async function notifyAdmins({ type, title, message = null, body = message, link, emailSubject, emailHtml }) {
     const { data: admins, error } = await supabase.from("profiles").select("id, email").eq("role", "admin");
     if (error) return console.error("[notifyAdmins] fetch admins failed", error);
     if (!admins?.length) return;

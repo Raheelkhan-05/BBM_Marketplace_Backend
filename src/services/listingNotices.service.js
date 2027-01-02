@@ -2,16 +2,13 @@
 // The two automatic messages a seller gets about their listings:
 //   live    -> a listing went live without waiting for admin
 //   expired -> a live listing reached its end date and is hidden from buyers
-//
-// The first one is sent at once. More of the same kind for the same seller shortly after (bulk upload, many
-// listings ending one after another) are collected into ONE message, because the seller's notification list only
-// holds the latest 30 and a flood would push order updates out of it.
+// Many at once (bulk upload, listings ending one after another) become one message: see groupedNotices.
 import { supabase } from "../config/supabase.js";
-import { notifyUser, notifySellerSubmissionsChanged } from "./notifications.service.js";
+import { notifySellerSubmissionsChanged } from "./notifications.service.js";
+import { groupedNotice } from "./groupedNotices.service.js";
 import { bumpVer, sellerListScope } from "./cache.service.js";
 
 const MIN = 60_000;
-const MAX_WAIT_MS = 30 * MIN;
 
 const KINDS = {
     live: {
@@ -51,49 +48,11 @@ async function userIdOf(sellerId) {
     return data?.user_id || sellerId;
 }
 
-async function send(kind, sellerId, items) {
-    try {
-        const k = KINDS[kind];
-        await notifyUser({
-            userId: await userIdOf(sellerId), type: k.type,
-            ...(items.length === 1 ? k.one(items[0]) : k.many(items.length)),
-        });
-    } catch (e) {
-        console.error(`[listingNotices] ${kind} notice failed for seller`, sellerId, e?.message || e);
-    }
-}
-
-const windows = new Map(); // "kind:sellerId" -> { items, since, timer }
-
-function arm(key, kind, sellerId, w, ms) {
-    clearTimeout(w.timer);
-    w.timer = setTimeout(() => {
-        if (!w.items.length) { windows.delete(key); return; }
-        const items = w.items;
-        w.items = []; w.since = 0;
-        arm(key, kind, sellerId, w, KINDS[kind].quietMs);
-        void send(kind, sellerId, items);
-    }, ms);
-    w.timer.unref?.();
-}
-
 // items: [{ id, name }]. Never throws.
 export async function noticeListings(kind, sellerId, items) {
     if (!sellerId || !items?.length) return;
     const list = items.map((x) => ({ id: x.id, name: x.name || "Your product" }));
-    const key = `${kind}:${sellerId}`;
-    const { quietMs } = KINDS[kind];
-    const open = windows.get(key);
-    if (!open) {
-        const w = { items: [], since: 0, timer: null };
-        windows.set(key, w);
-        arm(key, kind, sellerId, w, quietMs);
-        await send(kind, sellerId, list);
-        return;
-    }
-    open.items.push(...list);
-    if (!open.since) open.since = Date.now();
-    arm(key, kind, sellerId, open, Math.max(0, Math.min(quietMs, open.since + MAX_WAIT_MS - Date.now())));
+    await groupedNotice(KINDS[kind], sellerId, list, () => userIdOf(sellerId));
 }
 
 // Refreshes the seller's open screens (owner and team) and drops their cached product list. Never throws.

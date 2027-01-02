@@ -1,5 +1,5 @@
 import { supabase } from "../config/supabase.js";
-import { notifyUser } from "../services/notifications.service.js";
+import { noticeListings, refreshSellerListings } from "../services/listingNotices.service.js";
 import { slugify } from "../services/slugify.js";
 
 const LEVEL_CONFIG = {
@@ -253,6 +253,7 @@ export async function approveCatalogEntry(req, res) {
 
     // NEW: brand_item can no longer be approved without a category chain —
     // sellers no longer supply one, so this is the one place it gets set.
+    let wasApproved = false; // approving an already approved product again must not message its sellers again
     if (level === "brand_item") {
         const genericProductId = body.parentId || null;
         if (!genericProductId) {
@@ -265,7 +266,8 @@ export async function approveCatalogEntry(req, res) {
 
         // NEW — packaging must be set (either already on the row, or in this
         // approval's body) before this brand item can go live for sellers.
-        const { data: current } = await supabase.from("hs_generic_product_brands").select("unit, pack_size, units_per_master_pack").eq("id", id).maybeSingle();
+        const { data: current } = await supabase.from("hs_generic_product_brands").select("unit, pack_size, units_per_master_pack, review_status").eq("id", id).maybeSingle();
+        wasApproved = current?.review_status === "approved";
         const finalUnit = body.unit ?? current?.unit;
         const finalPack = body.pack_size ?? current?.pack_size;
         const finalMaster = body.units_per_master_pack ?? current?.units_per_master_pack;
@@ -285,26 +287,23 @@ export async function approveCatalogEntry(req, res) {
     if (error) return res.status(500).json({ success: false, message: error.message });
 
     // brand_item approval is the point at which seller listings linked to
-    // it actually become visible to buyers — notify every seller with a
-    // submission pointing at this brand item.
-    if (level === "brand_item") {
+    // it actually become visible to buyers: tell every seller whose own
+    // listing is live. One still in review, rejected, paused or expired is not visible yet.
+    if (level === "brand_item" && !wasApproved) {
         const { data: submissions, error: subErr } = await supabase
             .from("seller_product_submissions")
-            .select("seller_id")
-            .eq("generic_product_brand_id", id);
+            .select("id, seller_id, expires_at")
+            .eq("generic_product_brand_id", id)
+            .eq("review_status", "approved").eq("is_active", true).is("deleted_at", null);
 
         if (subErr) {
             console.error("Failed to fetch seller submissions for notify:", subErr.message);
-        } else if (submissions?.length) {
-            const uniqueSellerIds = [...new Set(submissions.map((s) => s.seller_id))];
-            uniqueSellerIds.forEach((sellerId) => {
-                notifyUser(sellerId, {
-                    type: "brand_item_approved",
-                    title: "Your product is live!",
-                    message: `"${data.name}" has been approved and is now visible to buyers.`,
-                    link: `/sell/products`,
-                });
-            });
+        } else {
+            for (const s of submissions || []) {
+                if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) continue;
+                void noticeListings("live", s.seller_id, [{ id: s.id, name: data.name }]);
+                void refreshSellerListings(s.seller_id);
+            }
         }
     }
 
