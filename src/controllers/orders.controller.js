@@ -1,7 +1,7 @@
 // controllers/orders.controller.js
 import { supabase } from "../config/supabase.js";
 import { notifyUser, notifyOrderChanged, notifyUserOrdersChanged, notifyCreditChanged } from "../services/realtimeBroadcast.js";
-import { sendOrderUpdateWhatsApp } from "../services/whatsapp.service.js";
+import { sendOrderPlacedWhatsApp } from "../services/orderPlacedWhatsApp.service.js";
 import { notifyIfWalletJustBlocked } from "../services/walletNotifications.service.js";
 import { fetchCustomPriceMap, resolveEffectiveBasePrice } from "../../shared/customPricing.js";
 import { isListingExpired } from "../../shared/listingValidity.js";
@@ -597,22 +597,13 @@ export async function placeOrder(req, res) {
         has_transport_option: !!transportRouteOptionId,
     });
 
-    {
-        // The company owner, and the team member who placed the order. One message per phone number.
-        const { data: people } = await supabase.from("profiles").select("name, phone")
-            .in("id", [...new Set([buyerId, req.actor?.id || buyerId])]);
-        const byPhone = new Map((people || []).filter((p) => p.phone).map((p) => [String(p.phone), p]));
-        for (const person of byPhone.values()) {
-            void sendOrderUpdateWhatsApp({
-                to: person.phone, name: person.name,
-                headline: `Your order #${row.order_number} has been placed successfully.`,
-                detail: row.order_status === "awaiting_payment"
-                    ? "Please complete your payment to confirm this order."
-                    : `Estimated delivery: ${row.estimated_delivery_date || "will be shared soon"}.`,
-                footer: "Track your order anytime in the app.",
-            }).catch((e) => console.error("[placeOrder] whatsapp failed:", e?.message || e));
-        }
-    }
+    void sendOrderPlacedWhatsApp({
+        buyerId, actorId: req.actor?.id,
+        headline: `Your order #${row.order_number} has been placed successfully.`,
+        detail: row.order_status === "awaiting_payment"
+            ? "Please complete your payment to confirm this order."
+            : `Estimated delivery: ${row.estimated_delivery_date || "will be shared soon"}.`,
+    });
 
     if (row.order_status !== "awaiting_payment") {
         if (row.seller_user_id) {

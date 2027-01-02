@@ -4,6 +4,7 @@ import { purchaseQtyToSaleUnitQty, saleUnitLabel } from "../../shared/packUnits.
 import { checkOrderWindow, checkLocationServiceable } from "../../shared/orderConstraints.js";
 import { notifyAdmins, notifyAdminPaymentsChanged } from "../services/notifications.service.js";
 import { captureServer } from "../services/analytics.service.js";
+import { sendOrderPlacedWhatsApp } from "../services/orderPlacedWhatsApp.service.js";
 
 const VALID_BASES = ["per_unit", "per_pack", "per_master_pack"];
 
@@ -338,6 +339,15 @@ export async function checkoutCart(req, res) {
         groupNumber: data.group_number,
         totalAmount: data.total_amount,
         sellerOrderCount: data.seller_order_count,
+    });
+
+    const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    const total = Number(data.total_amount) || 0;
+    void sendOrderPlacedWhatsApp({
+        buyerId: req.user.id, actorId: req.actor?.id,
+        headline: `Your cart order of ₹${total.toLocaleString("en-IN", { maximumFractionDigits: 2 })} has been placed successfully.`,
+        detail: `${plural(cartItems.length, "product")} from ${plural(sellerIds.length, "seller")}. Please complete your payment to confirm this order.`,
+        repeatKey: `cart:${total}`,
     });
 }
 
