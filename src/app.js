@@ -61,6 +61,7 @@ import productQaRoutes from "./routes/productQa.routes.js";
 import adminWhatsappRoutes from "./routes/adminWhatsapp.routes.js";
 import adminSeoIndexRoutes from "./routes/adminSeoIndex.routes.js";
 import adminBrandContentRoutes from "./routes/adminBrandContent.routes.js";
+import adminProductSeoRoutes from "./routes/adminProductSeo.routes.js";
 import schedulerRoutes from "./routes/scheduler.routes.js";
 
 export function createApp() {
@@ -161,6 +162,7 @@ export function createApp() {
   app.use("/api/admin/whatsapp", adminWhatsappRoutes)
   app.use("/api/admin/seo-index", adminSeoIndexRoutes);
   app.use("/api/admin/brand-content", adminBrandContentRoutes);
+  app.use("/api/admin/product-seo", adminProductSeoRoutes);
   app.use("/api/admin", adminRoutes);
   app.use("/api/notifications", notificationRoutes);
   app.use("/api/shop", shopRoutes);

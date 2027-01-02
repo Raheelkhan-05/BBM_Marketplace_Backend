@@ -26,6 +26,7 @@
 // response without asking first (it used to allow 30-60 s), so an updated brand logo shows
 // up on the next load. Responses still carry an ETag, so an unchanged list is a cheap 304.
 
+import { refineFeed } from "../services/searchGuard.service.js";
 import { supabaseAdmin } from "../config/supabase.js";
 import { sanitizeStoreTheme } from "../utils/storeTheme.js";
 
@@ -364,6 +365,14 @@ async function getPinnedFeed(req, res, { categoryId, q, sort, destPincode, destS
 // getGenericProductBrands), scoped by category only, with no generic
 // product picked yet. categoryId omitted = browse everything.
 // GET /api/catalog/brand-items-feed?categoryId=&q=&sort=&limit=&offset=
+const browseFeed = (args) => rpcWithRetry("catalog_browse_feed", args);
+
+// The feed, with search results that only share a number or colour with the search left out (searchGuard.service.js).
+async function searchFeed(args) {
+    const result = await browseFeed(args);
+    return result.error || !args.p_q ? result : { ...result, data: await refineFeed(args, result.data, browseFeed) };
+}
+
 export async function getBrandItemsFeed(req, res) {
     const { categoryId = "", q = "", sort = "relevance", destPincode, destState } = req.query;
     const limit = parseIntSafe(req.query.limit, 24);
@@ -415,7 +424,7 @@ export async function getBrandItemsFeed(req, res) {
 
         let p = guestFeedInflight.get(key);
         if (!p) {
-            p = rpcWithRetry("catalog_browse_feed", rpcArgs).finally(() => guestFeedInflight.delete(key));
+            p = searchFeed(rpcArgs).finally(() => guestFeedInflight.delete(key));
             guestFeedInflight.set(key, p);
         }
         result = await p;
@@ -424,7 +433,7 @@ export async function getBrandItemsFeed(req, res) {
             guestFeedCache.set(key, { t: Date.now(), body: { success: true, ...result.data } });
         }
     } else {
-        result = await rpcWithRetry("catalog_browse_feed", rpcArgs);
+        result = await searchFeed(rpcArgs);
     }
 
     const { data, error } = result;

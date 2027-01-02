@@ -57,6 +57,32 @@ export async function inspectUrl(url) {
     };
 }
 
+// Clicks, impressions, click rate and average position. dimensions: "date", "query", "page".
+export async function searchNumbers({ start, end, dimensions = [], rowLimit = 250 }) {
+    const { client, site } = await getSession();
+    const { data } = await client.request({
+        url: `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(site)}/searchAnalytics/query`,
+        method: "POST",
+        data: { startDate: start, endDate: end, dimensions, rowLimit, type: "web" },
+        timeout: TIMEOUT_MS,
+    });
+    return (data.rows || []).map((r) => ({ keys: r.keys || [], clicks: r.clicks || 0, impressions: r.impressions || 0, ctr: r.ctr || 0, position: r.position || 0 }));
+}
+
+export async function listSitemaps() {
+    const { client, site } = await getSession();
+    const { data } = await client.request({
+        url: `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(site)}/sitemaps`, timeout: TIMEOUT_MS,
+    });
+    return (data.sitemap || []).map((s) => ({
+        path: s.path, lastRead: s.lastDownloaded || null, pending: Boolean(s.isPending),
+        errors: Number(s.errors) || 0, warnings: Number(s.warnings) || 0,
+        submitted: (s.contents || []).reduce((n, c) => n + (Number(c.submitted) || 0), 0),
+    }));
+}
+
+export const siteName = async () => (await getSession()).site;
+
 export async function submitSitemap() {
     const { client, site } = await getSession();
     await client.request({

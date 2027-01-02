@@ -1,6 +1,7 @@
 // src/services/search.service.js
 // 1) Postgres search (fast, handles most queries)  2) embeddings only when that is not enough.
 import { supabaseAdmin } from "../config/supabase.js";
+import { refineSuggestions } from "./searchGuard.service.js";
 
 const MODEL = "gemini-embedding-2";
 const DIMS = 768;
@@ -53,7 +54,7 @@ export async function smartSearch({ q, limit = 8, offset = 0, categoryId = null,
         p_q: q, p_limit: limit, p_offset: offset, p_category_id: categoryId,
     });
     if (error) throw error;
-    let rows = data || [];
+    let rows = offset === 0 && !categoryId ? await refineSuggestions(q, data || [], limit) : data || [];
 
     const weak = !rows.length || rows[0].match_type === "partial";
     if (semantic && weak && !categoryId && offset === 0 && !hasPartNumber(q) && process.env.GEMINI_API_KEY) {

@@ -35,7 +35,7 @@ function readBrands(raw) {
     } catch { return []; }
 }
 
-export const overview = wrap((req) => getOverview({ fresh: req.query.fresh === "1", skipBrands: readBrands(req.query.skipBrands || "[]") }));
+export const overview = wrap((req) => getOverview({ fresh: req.query.fresh === "1", skipBrands: readBrands(req.query.skipBrands || "[]"), filledOnly: req.query.filled === "1" }));
 
 export const products = wrap((req) => listProducts({
     view: String(req.query.view || "released"), q: req.query.q, batch: req.query.batch, page: req.query.page,

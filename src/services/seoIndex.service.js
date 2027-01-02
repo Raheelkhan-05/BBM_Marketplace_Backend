@@ -5,7 +5,7 @@ import { supabaseAdmin as db } from "../config/supabase.js";
 import { productPath, RESERVED } from "../utils/productPath.js";
 import { buildProductSeo } from "./productSeo.js";
 import { inspectUrl, isConnected, submitSitemap } from "./searchConsole.service.js";
-import { fetchAll, getSitemap, logChange, SITE } from "./seo.service.js";
+import { fetchAll, getSitemap, isMissingTable, logChange, SITE } from "./seo.service.js";
 
 const CACHE_MS = 20_000;
 const DAY_MS = 86_400_000;
@@ -21,7 +21,7 @@ const dayIST = (t) => new Date(new Date(t).getTime() + 330 * 60_000).toISOString
 /* ───────────── loading ───────────── */
 
 async function loadRows() {
-    const [settings, rows, products, listings, sellers] = await Promise.all([
+    const [settings, rows, products, listings, sellers, texts] = await Promise.all([
         db.from("seo_index_settings").select("batch_size, daily_limit").maybeSingle(),
         fetchAll(() => db.from("seo_product_index").select("*").order("product_id")),
         fetchAll(() => db.from("hs_generic_product_brands")
@@ -31,11 +31,14 @@ async function loadRows() {
             .select("id, seller_id, generic_product_brand_id, is_active, expires_at, dispatch_district, dispatch_state")
             .eq("review_status", "approved").eq("visibility_mode", "public").is("deleted_at", null).order("id")),
         fetchAll(() => db.from("seller_profiles").select("id").eq("status", "approved").is("deleted_at", null).order("id")),
+        // Products with details from the page "Product SEO". Its table may not be there yet.
+        fetchAll(() => db.from("seo_product_content").select("product_id, live").not("live", "is", null).order("product_id"))
+            .catch((e) => { if (isMissingTable(e)) return []; throw e; }),
     ]);
     if (settings.error) throw settings.error;
     return {
         settings: { batchSize: settings.data?.batch_size ?? 12, dailyLimit: settings.data?.daily_limit ?? 15 },
-        rows, products, listings, sellers,
+        rows, products, listings, sellers, texts,
     };
 }
 
@@ -66,7 +69,7 @@ function findIssues(it, now) {
     return out;
 }
 
-export function buildState({ settings, rows, products, listings, sellers }, now = Date.now()) {
+export function buildState({ settings, rows, products, listings, sellers, texts = [] }, now = Date.now()) {
     const approved = new Set(sellers.map((s) => s.id));
     const listingsOf = new Map();
     for (const l of listings) {
@@ -74,6 +77,7 @@ export function buildState({ settings, rows, products, listings, sellers }, now 
         listingsOf.get(l.generic_product_brand_id).push(l);
     }
     const rowOf = new Map(rows.map((r) => [r.product_id, r]));
+    const textOf = new Map(texts.map((t) => [t.product_id, t.live]));
     const titleCount = new Map();
 
     const items = products.map((p) => {
@@ -81,7 +85,10 @@ export function buildState({ settings, rows, products, listings, sellers }, now 
         const live = own.filter((l) => l.is_active && approved.has(l.seller_id) && (!l.expires_at || Date.parse(l.expires_at) > now));
         const row = rowOf.get(p.id);
         const places = new Set(own.map((l) => [l.dispatch_district, l.dispatch_state].filter(Boolean).join(", ")));
-        const seo = buildProductSeo(p, places.size === 1 ? [...places][0] || null : null);
+        const text = textOf.get(p.id);
+        const seo = text?.meta_title
+            ? { title: text.meta_title, description: text.meta_description }
+            : buildProductSeo(p, places.size === 1 ? [...places][0] || null : null);
         titleCount.set(seo.title, (titleCount.get(seo.title) || 0) + 1);
         const path = productPath(p);
 
@@ -89,6 +96,7 @@ export function buildState({ settings, rows, products, listings, sellers }, now 
             id: p.id, slug: p.slug, name: p.name, brand: p.brand_name, image: p.image,
             path, url: SITE + path, reserved: RESERVED.has(p.slug),
             title: seo.title, description: seo.description,
+            filled: Boolean(text), // details reviewed and published on the page "Product SEO"
             isPublic: own.length > 0,
             live: live.length > 0,
             sellers: live.length,
@@ -147,7 +155,8 @@ function orderQueue(items, now) {
 }
 
 let cache = null;
-async function getState({ fresh = false } = {}) {
+export const forgetIndexState = () => { cache = null; };
+export async function getState({ fresh = false } = {}) {
     if (!fresh && cache && Date.now() - cache.t < CACHE_MS) return cache.state;
     const state = buildState(await loadRows());
     cache = { t: Date.now(), state };
@@ -185,8 +194,10 @@ function waitingBrands(queue) {
 }
 
 // skipBrands: brand keys to leave out of the next batch. The next waiting products of other brands take their place.
-export async function getOverview({ fresh, skipBrands = [] } = {}) {
-    const { settings, items, queue, releasedToday, remainingToday } = await getState({ fresh });
+// filledOnly: only products whose details were published on the page "Product SEO".
+export async function getOverview({ fresh, skipBrands = [], filledOnly = false } = {}) {
+    const { settings, items, queue: waiting, releasedToday, remainingToday } = await getState({ fresh });
+    const queue = filledOnly ? waiting.filter((i) => i.filled) : waiting;
     const released = items.filter((i) => i.status === "released");
     // When today is used up, show what tomorrow's batch will be.
     const nextSize = Math.min(settings.batchSize, remainingToday || settings.dailyLimit);
@@ -199,13 +210,14 @@ export async function getOverview({ fresh, skipBrands = [] } = {}) {
             released: released.length,
             indexed: released.filter((i) => i.google.indexed).length,
             unchecked: released.filter((i) => !i.google.checkedAt).length,
-            queue: queue.length,
+            queue: waiting.length,
+            filled: waiting.filter((i) => i.filled).length,
             held: items.filter((i) => i.status === "held").length,
             notLive: items.filter((i) => i.status === "queued" && !i.live).length,
             issues: released.filter((i) => i.issues.length).length,
         },
         today: { released: releasedToday, remaining: remainingToday },
-        daysLeft: Math.ceil(queue.length / Math.min(settings.batchSize, settings.dailyLimit)),
+        daysLeft: Math.ceil(waiting.length / Math.min(settings.batchSize, settings.dailyLimit)),
         brands: waitingBrands(queue),
         nextBatch: queue.filter((i) => !skip.has(brandKey(i.brand))).slice(0, nextSize),
         batches: batchHistory(items).slice(0, 30),

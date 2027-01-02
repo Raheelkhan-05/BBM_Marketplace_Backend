@@ -258,6 +258,16 @@ async function isReleased(productId) {
 }
 
 
+// The Google title and description published on the admin page "Product SEO", or null. They are a bonus: when they
+// cannot be read, the page still gets its automatic title.
+async function googleTexts(productId) {
+    const { data, error } = await supabaseAdmin
+        .from("seo_product_content").select("live").eq("product_id", productId).maybeSingle();
+    if (error && !isMissingTable(error)) console.error("[seo] product texts:", error.message);
+    return data?.live?.meta_title ? { title: data.live.meta_title, description: data.live.meta_description } : null;
+}
+
+
 // Returns null when there is no such product. Throws on a database error, so that a short outage is
 // never reported to Google as "product not found".
 async function lookupProduct(idOrSlug) {
@@ -275,7 +285,7 @@ async function lookupProduct(idOrSlug) {
 
     // Expired listings count too: a listing that is waiting to be renewed must not drop the page
     // out of Google. Restricted listings do not count, because visitors cannot see them.
-    const [{ data: listings, error: listingError }, released] = await Promise.all([
+    const [{ data: listings, error: listingError }, released, texts] = await Promise.all([
         supabaseAdmin
             .from("seller_product_submissions")
             .select("dispatch_district, dispatch_state")
@@ -285,6 +295,7 @@ async function lookupProduct(idOrSlug) {
             .is("deleted_at", null)
             .limit(100),
         isReleased(product.id),
+        googleTexts(product.id),
     ]);
 
     if (listingError) throw listingError;
@@ -297,6 +308,7 @@ async function lookupProduct(idOrSlug) {
         ...product,
         indexable: released && listings.length > 0,
         place: places.size === 1 ? [...places][0] || null : null,
+        texts,
     };
 }
 
@@ -381,7 +393,7 @@ export async function buildDefault(slug) {
 async function buildProductDefault(slug, idOrSlug) {
     const p = await lookupProduct(idOrSlug);
     const { title, description } = p
-        ? buildProductSeo(p, p.place)
+        ? p.texts || buildProductSeo(p, p.place)
         : { title: "Page not found | BBM", description: "This page is not available on BBM." };
 
     return {

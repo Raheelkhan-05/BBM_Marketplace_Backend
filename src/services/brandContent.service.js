@@ -27,7 +27,7 @@ export const LIMITS = {
 };
 
 // Plain text only: AI answers often carry links, citations and markdown.
-function plain(v) {
+export function plain(v) {
     return String(v ?? "")
         .replace(/<[^>]*>/g, "")
         .replace(/\s*\(\s*\[[^\]]*\]\([^)]*\)\s*\)/g, "")
@@ -39,7 +39,7 @@ function plain(v) {
         .trim();
 }
 
-function httpsUrl(v) {
+export function httpsUrl(v) {
     try {
         const u = new URL(String(v || "").trim());
         if (u.protocol !== "https:" && u.protocol !== "http:") return "";
@@ -79,9 +79,9 @@ export function parseAnswer(text) {
     throw httpError(422, "That answer is cut off or damaged. Copy the whole reply again, or ask the AI to send only the JSON.");
 }
 
-const FILLER = /\b(best|leading|no\.? ?1|number one|world[- ]class|renowned|unmatched|unparalleled|top[- ]quality|premium[- ]quality|high[- ]quality|superior|cutting[- ]edge|state[- ]of[- ]the[- ]art|one[- ]stop|trusted|reliable partner|seamless|elevate|unlock|look no further|wide range)\b/i;
-const RELATION = /\b(authori[sz]ed|official (?:dealer|distributor|partner|seller|store)|exclusive|genuine|100% original)\b/i;
-const CONTACT = /(₹|\bRs\.? ?\d|\bINR\b|[\w.]+@[\w-]+\.\w+|\b[6-9]\d{9}\b)/;
+export const FILLER = /\b(best|leading|no\.? ?1|number one|world[- ]class|renowned|unmatched|unparalleled|top[- ]quality|premium[- ]quality|high[- ]quality|superior|cutting[- ]edge|state[- ]of[- ]the[- ]art|one[- ]stop|trusted|reliable partner|seamless|elevate|unlock|look no further|wide range)\b/i;
+export const RELATION = /\b(authori[sz]ed|official (?:dealer|distributor|partner|seller|store)|exclusive|genuine|100% original)\b/i;
+export const CONTACT = /(₹|\bRs\.? ?\d|\bINR\b|[\w.]+@[\w-]+\.\w+|\b[6-9]\d{9}\b)/;
 const digits = (s) => String(s).match(/\d+(?:[.,]\d+)*/g) || [];
 
 // Brand pages that differ only in the name are what Google calls scaled or duplicate content. So every text is
@@ -273,7 +273,7 @@ const SCHEMA = { type: "object", properties: SCHEMA_PROPS, required: Object.keys
 let client = null;
 const running = new Map(); // one generation per brand at a time, so a double click is not paid twice
 
-async function askAi(prompt) {
+export async function askAi(prompt, { name = "brand_content", schema = SCHEMA } = {}) {
     if (!process.env.OPENAI_API_KEY) throw httpError(409, "AI is not connected on the server. Use Copy prompt instead.");
     client ??= new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
     let res;
@@ -284,7 +284,7 @@ async function askAi(prompt) {
             tools: [{ type: "web_search" }],
             include: ["web_search_call.action.sources"],
             input: prompt,
-            text: { format: { type: "json_schema", name: "brand_content", schema: SCHEMA, strict: true } },
+            text: { format: { type: "json_schema", name, schema, strict: true } },
         }, { timeout: GENERATE_MS, maxRetries: 0 });
     } catch (e) {
         console.error("[brandContent] generate:", e?.status || "", e?.message);
@@ -295,7 +295,7 @@ async function askAi(prompt) {
         ...(o.action?.sources || []).map((s) => s.url), o.action?.url,
         ...(o.content || []).flatMap((c) => (c.annotations || []).map((a) => a.url)),
     ]).map(host).filter(Boolean))];
-    return { answer: parseAnswer(res.output_text), visited };
+    return { answer: parseAnswer(res.output_text), visited, text: res.output_text };
 }
 
 export async function generateContent(key) {

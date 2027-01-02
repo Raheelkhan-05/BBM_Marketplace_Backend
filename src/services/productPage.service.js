@@ -117,19 +117,23 @@ export function renderProductPage({ item, sellers, total, site, description = ""
     const url = site + productPath(item);
     const brandPath = brand ? `/brand/${encodeURIComponent(String(item.brandName).trim().toLowerCase())}` : "";
     const images = [...new Set([item.image, ...(item.images || [])].filter(Boolean))];
-    const category = [visible(item.category?.name), visible(item.subcategory?.name)].filter(Boolean).join(" / ");
+    const category = [item.category, item.subcategory, item.genericProduct].map((c) => visible(c?.name)).filter(Boolean).join(" / ");
     const offers = sellers.map(offerOf).filter(Boolean);
     const specs = (Array.isArray(item.specifications) ? item.specifications : [])
         .map((x) => [x?.label ?? x?.name ?? x?.key, x?.value])
         .filter(([k, v]) => k && v != null && typeof v !== "object" && String(v).trim());
 
+    const about = String(item.description || "").split(/\n+/).map((p) => p.trim()).filter(Boolean);
+
     const facts = [
         ["Brand", brand && `<a href="${esc(brandPath)}">${esc(brand)}</a>`],
+        ["Manufacturer", esc(item.manufacturer)],
         ["Model no.", esc(item.modelNo)],
+        ["Grade", esc(item.gradeVariant)],
         ["Category", esc(category)],
         ["Packing", offers[0] ? esc(packagingText(offers[0], item.unit || offers[0].s.unit)) : ""],
         ...specs.map(([k, v]) => [k, esc(v)]),
-    ].filter(([, v]) => v);
+    ].filter(([k, v], i, all) => v && all.findIndex(([x, y]) => y && x.toLowerCase() === k.toLowerCase()) === i);
 
     const html = [
         `<main style="max-width:760px;margin:0 auto;padding:24px;font-family:system-ui,sans-serif;line-height:1.6">`,
@@ -138,7 +142,7 @@ export function renderProductPage({ item, sellers, total, site, description = ""
         description ? `<p>${esc(description)}</p>` : "",
         images[0] ? `<img src="${esc(images[0])}" alt="${esc(name)}" width="400">` : "",
         `<dl>${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>`,
-        item.description ? `<p>${esc(item.description)}</p>` : "",
+        about.length ? `<h2>Description</h2>${about.map((p) => `<p>${esc(p)}</p>`).join("")}` : "",
         offers.length
             ? `<h2>${plural(Math.max(Number(total) || 0, offers.length), "seller")} listing this</h2><ul>${offers.map(sellerHtml).join("")}</ul>`
             : `<h2>No sellers are listing this right now</h2>`,
@@ -163,6 +167,7 @@ export function renderProductPage({ item, sellers, total, site, description = ""
             brand: brand ? { "@type": "Brand", name: brand } : undefined,
             model: item.modelNo || undefined,
             sku: item.slug || item.id,
+            additionalProperty: specs.length ? specs.map(([k, v]) => ({ "@type": "PropertyValue", name: String(k), value: String(v) })) : undefined,
             category: category || undefined,
             offers: offersLd(offers, url, total),
         });
@@ -229,6 +234,11 @@ async function load(idOrSlug, site, description) {
     return renderProductPage({
         item: detail.data, sellers: sellers.data?.items || [], total: sellers.data?.total, site, description,
     });
+}
+
+// After the details of a product changed.
+export function forgetProductPages(keys) {
+    for (const k of keys) cache.delete(k);
 }
 
 // { body, jsonLd } or null when there is no such product.
