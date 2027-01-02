@@ -84,7 +84,8 @@ export async function getPeople(req, res) {
         if (r.error) return fail(res, 400, r.error);
 
         const ver = await getVer(`sm:${ctx.companyId}`);
-        const body = await cached(`smp3:${ctx.companyId}:${ver}:${hashKey([r.from, r.to])}`, 20, async () => {
+        const namesOnly = req.query.names === "1"; // the employee filter: no activity numbers
+        const body = await cached(`smp3:${ctx.companyId}:${ver}:${namesOnly ? "names" : hashKey([r.from, r.to])}`, 20, async () => {
             let members = [];
             if (ctx.teamId) {
                 const { data, error } = await supabaseAdmin.from("team_members").select("user_id, joined_at")
@@ -97,7 +98,7 @@ export async function getPeople(req, res) {
             if (ids.length) {
                 const [p, s] = await Promise.all([
                     supabaseAdmin.from("profiles").select("id, name, phone, email").in("id", ids),
-                    supabaseAdmin.rpc("sales_activity_summary", { p_company: ctx.companyId, p_actors: ids, p_from: r.fromTs, p_to: r.toTs }),
+                    namesOnly ? { data: [] } : supabaseAdmin.rpc("sales_activity_summary", { p_company: ctx.companyId, p_actors: ids, p_from: r.fromTs, p_to: r.toTs }),
                 ]);
                 if (p.error) throw p.error;
                 if (s.error) throw s.error;

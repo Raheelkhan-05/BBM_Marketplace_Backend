@@ -277,6 +277,42 @@ async function countOrThrow(query) {
     return result.count || 0;
 }
 
+// Quotes, latest thread entry, people's names, lists and first creators of the rows on one page.
+async function rowDetails(rows) {
+    const ids = rows.map((r) => r.id);
+    if (!ids.length) return { quoteCounts: new Map(), latestByEnquiry: new Map(), names: new Map(), tagDefs: new Map(), creators: new Map() };
+
+    const [quoteRows, latestEntries, names, tagDefs, creators] = await Promise.all([
+        db.from("sales_quotes").select("enquiry_id").in("enquiry_id", ids),
+        db.from("sales_thread_entries")
+            .select("enquiry_id, author_id, author_name, created_at, id")
+            .in("enquiry_id", ids)
+            .order("created_at", { ascending: false })
+            .order("id", { ascending: false })
+            .limit(1000),
+        profileNames(rows.flatMap((r) => [r.created_by_actor_id, r.last_updated_by_actor_id])),
+        tagDefsFor(ids),
+        creatorsOf(ids),
+    ]);
+    if (quoteRows.error) throw quoteRows.error;
+    if (latestEntries.error) throw latestEntries.error;
+
+    const quoteCounts = new Map();
+    for (const q of quoteRows.data || []) quoteCounts.set(q.enquiry_id, (quoteCounts.get(q.enquiry_id) || 0) + 1);
+
+    // Latest entry per enquiry: fallback for older rows without updater fields.
+    const latestByEnquiry = new Map();
+    for (const entry of latestEntries.data || []) {
+        if (!latestByEnquiry.has(entry.enquiry_id)) latestByEnquiry.set(entry.enquiry_id, entry);
+    }
+    // Only those older rows can need a name that wasn't asked for yet.
+    const missing = rows.filter((r) => !r.last_updated_by_actor_id)
+        .map((r) => latestByEnquiry.get(r.id)?.author_id).filter((id) => id && !names.has(id));
+    if (missing.length) for (const [id, name] of await profileNames(missing)) names.set(id, name);
+
+    return { quoteCounts, latestByEnquiry, names, tagDefs, creators };
+}
+
 // -----------------------------------------------------------------------------
 // GET /api/sales-monitor/enquiries
 //   ?actorId= &q= &status=open|won|lost|reminder|cold &heat=hot|warm|cold|dead|none
@@ -304,16 +340,19 @@ export async function listMonitorEnquiries(req, res) {
         const status = ENQUIRY_STATUSES.includes(req.query.status) ? req.query.status : "";
         const heat = [...HEAT_KEYS, "none"].includes(req.query.heat) ? req.query.heat : "";
         const listIds = parseListIds(req.query.lists);
-        const unread = await unreadOf(scope.actorId);
+        // Every trip to the database costs time, so whatever doesn't need another answer first goes together.
+        const [unread, activityIds, canTransfer] = await Promise.all([
+            unreadOf(scope.actorId),
+            dates.start || dates.endExclusive
+                ? getActivityRecordIds("sales_thread_entries", "enquiry_id", dates, {
+                    parentTable: "rfq_enquiries",
+                    parentColumn: "buyer_id",
+                    companyId: scope.companyId,
+                })
+                : [],
+            transfersReady(),
+        ]);
         const unreadIds = [...unread.keys()].slice(0, UNREAD_IDS_MAX).sort();
-
-        const activityIds = dates.start || dates.endExclusive
-            ? await getActivityRecordIds("sales_thread_entries", "enquiry_id", dates, {
-                parentTable: "rfq_enquiries",
-                parentColumn: "buyer_id",
-                companyId: scope.companyId,
-            })
-            : [];
 
         const filters = { companyId: scope.companyId, actorId: actorFilter, ownedOnly: req.query.owned === "1", search, dates, activityIds };
 
@@ -349,18 +388,25 @@ export async function listMonitorEnquiries(req, res) {
             return applyHeat(q, h);
         };
 
+        // The details of the rows start as soon as the rows are there, without waiting for the counts.
+        const withDetails = async () => {
+            const found = await listQuery;
+            if (found.error) throw found.error;
+            return { list: found, details: await rowDetails(found.data || []) };
+        };
+
         const [
-            list, all, open, reminder, cold, won, lost, unreadCount,
+            { list, details }, all, open, reminder, cold, won, lost, unreadCount,
             hHot, hWarm, hCold, hDead, hNone,
         ] = await Promise.all([
-            listQuery,
+            withDetails(),
             countOrThrow(countsQuery()),
             countOrThrow(countsQuery("open")),
             countOrThrow(countsQuery("reminder")),
             countOrThrow(countsQuery("cold")),
             countOrThrow(countsQuery("won")),
             countOrThrow(countsQuery("lost")),
-            countOrThrow(countsQuery("unread")),
+            unreadIds.length ? countOrThrow(countsQuery("unread")) : 0,
             countOrThrow(heatCountQuery("hot")),
             countOrThrow(heatCountQuery("warm")),
             countOrThrow(heatCountQuery("cold")),
@@ -368,44 +414,8 @@ export async function listMonitorEnquiries(req, res) {
             countOrThrow(heatCountQuery("none")),
         ]);
 
-        if (list.error) throw list.error;
-
         const rows = list.data || [];
-        const ids = rows.map((r) => r.id);
-
-        // Quotes and latest thread entries for the current page only.
-        const empty = { data: [], error: null };
-        const [quoteRows, latestEntries] = ids.length
-            ? await Promise.all([
-                db.from("sales_quotes").select("enquiry_id").in("enquiry_id", ids),
-                db.from("sales_thread_entries")
-                    .select("enquiry_id, author_id, author_name, created_at, id")
-                    .in("enquiry_id", ids)
-                    .order("created_at", { ascending: false })
-                    .order("id", { ascending: false })
-                    .limit(1000),
-            ])
-            : [empty, empty];
-
-        if (quoteRows.error) throw quoteRows.error;
-        if (latestEntries.error) throw latestEntries.error;
-
-        const quoteCounts = new Map();
-        for (const q of quoteRows.data || []) quoteCounts.set(q.enquiry_id, (quoteCounts.get(q.enquiry_id) || 0) + 1);
-
-        // Latest entry per enquiry: fallback for older rows without updater fields.
-        const latestByEnquiry = new Map();
-        for (const entry of latestEntries.data || []) {
-            if (!latestByEnquiry.has(entry.enquiry_id)) latestByEnquiry.set(entry.enquiry_id, entry);
-        }
-
-        const actorIds = [];
-        for (const r of rows) {
-            const latest = latestByEnquiry.get(r.id);
-            actorIds.push(r.created_by_actor_id, r.last_updated_by_actor_id || latest?.author_id);
-        }
-        const names = await profileNames(actorIds);
-        const [tagDefs, creators] = await Promise.all([tagDefsFor(ids), creatorsOf(ids)]);
+        const { quoteCounts, latestByEnquiry, names, tagDefs, creators } = details;
 
         const items = rows.map((r) => {
             const latest = latestByEnquiry.get(r.id);
@@ -454,7 +464,7 @@ export async function listMonitorEnquiries(req, res) {
             hasMore: offset + items.length < (list.count ?? 0),
             counts: { all, open, reminder, cold, won, lost, unread: unreadCount },
             unreadMessages: [...unread.values()].reduce((a, v) => a + v.unread, 0),
-            canTransfer: await transfersReady(),
+            canTransfer,
             heatCounts: { hot: hHot, warm: hWarm, cold: hCold, dead: hDead, none: hNone },
         });
     } catch (e) {
