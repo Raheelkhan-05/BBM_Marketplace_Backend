@@ -29,6 +29,34 @@ export const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /* ───────────── pure builders ───────────── */
 
+// Google's fixed values have no "made to order". BackOrder is the honest one: orders are taken now, the goods follow later.
+const AVAILABILITY_TEXT = { InStock: "In stock", OutOfStock: "Out of stock", BackOrder: "Made to order" };
+
+function availabilityOf(s, moq) {
+    if (s.stock_type === "made_to_order") return "BackOrder";
+    if (s.stock_type !== "ready_stock") return null; // not filled in: nothing is claimed
+    return s.stock_quantity != null && Number(s.stock_quantity) < moq ? "OutOfStock" : "InStock"; // no quantity = no limit, as in the cart
+}
+
+// The seller's return policy for Google, or undefined. The texts are the choices in listing_policy_options.
+// Left out on purpose: "manufacturing defects only" (Google would show it as a normal return) and "agreed with the seller".
+function returnPolicyOf(text) {
+    const t = String(text || "").toLowerCase();
+    const policy = { "@type": "MerchantReturnPolicy", applicableCountry: "IN" };
+    if (/\bnot eligible for return\b/.test(t)) {
+        return { ...policy, returnPolicyCategory: "https://schema.org/MerchantReturnNotPermitted" };
+    }
+    const days = Number(/^(\d+)-day return accepted for any reason\b/.exec(t)?.[1]);
+    if (!days) return undefined;
+    return {
+        ...policy,
+        returnPolicyCategory: "https://schema.org/MerchantReturnFiniteReturnWindow",
+        merchantReturnDays: days,
+        returnMethod: "https://schema.org/ReturnByMail",
+        ...(t.includes("buyer bears return freight") ? { returnFees: "https://schema.org/ReturnFeesCustomerResponsibility" } : {}),
+    };
+}
+
 function offerOf(s) {
     const price = Number(s.price);
     if (!(price > 0)) return null;
@@ -37,12 +65,13 @@ function offerOf(s) {
     const gst = Number(s.gst_percent) || 0;
     const moq = Math.max(1, Number(s.moq) || 1);
     const ex = deriveDisplayPrices(price / (1 + gst / 100), s.pack_size, s.units_per_master_pack);
-    const ready = s.stock_type === "ready_stock";
+    const availability = availabilityOf(s, moq);
     return {
         s, price: Math.round(price * 100) / 100, outer, packSize, gst, moq, ex,
         saleUnit: outer ? "master pack" : "pack",
-        // Made-to-order goods are neither in nor out of stock, so nothing is claimed for them.
-        availability: !ready ? null : Number(s.stock_quantity) < moq ? "OutOfStock" : "InStock",
+        availability,
+        makeDays: availability === "BackOrder" && Number(s.production_lead_time_days) > 0 ? Number(s.production_lead_time_days) : 0,
+        returns: returnPolicyOf(s.return_policy),
         place: [s.dispatch_district || s.city, s.dispatch_state || s.state].filter(Boolean).join(", "),
     };
 }
@@ -64,8 +93,9 @@ function sellerHtml(o) {
         `Minimum order: ${plural(o.moq, o.saleUnit)}`,
         packagingText(o, s.unit),
         o.place ? `Dispatched from: ${o.place}` : "",
-        o.availability === "InStock" ? "In stock" : o.availability === "OutOfStock" ? "Out of stock" : "Made to order",
+        o.availability ? AVAILABILITY_TEXT[o.availability] + (o.makeDays ? `, ready in ${plural(o.makeDays, "day")}` : "") : "",
         s.freight_included ? "Freight included" : "Freight extra",
+        s.return_policy ? `Returns: ${s.return_policy}` : "",
     ].filter(Boolean);
     const title = s.shop_slug ? `<a href="/seller/${encodeURIComponent(s.shop_slug)}">${name}</a>` : name;
     return `<li><h3>${title}</h3><ul>${rows.map((r) => `<li>${esc(r)}</li>`).join("")}</ul></li>`;
@@ -142,6 +172,9 @@ function offersLd(offers, url, total) {
             price: o.price, priceCurrency: "INR", valueAddedTaxIncluded: true, unitText: o.saleUnit,
         },
         availability: o.availability ? `https://schema.org/${o.availability}` : undefined,
+        // How long the seller needs to make it.
+        deliveryLeadTime: o.makeDays ? { "@type": "QuantitativeValue", value: o.makeDays, unitCode: "DAY" } : undefined,
+        hasMerchantReturnPolicy: o.returns,
         itemCondition: "https://schema.org/NewCondition",
         eligibleQuantity: { "@type": "QuantitativeValue", minValue: o.moq, unitText: o.saleUnit },
         seller: { "@type": "Organization", name: o.s.display_name || "Seller" },
