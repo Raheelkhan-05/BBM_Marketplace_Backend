@@ -5,6 +5,8 @@ import { notifyBuyerRfqApproved, notifyBuyerRfqRejected } from "../services/rfqN
 
 const EMBED = "*, hs_categories(id, name), hs_subcategories(id, name), hs_generic_products(id, name)";
 const safeSearch = (q) => String(q || "").replace(/[%_,()\\]/g, " ").trim().slice(0, 80);
+// Internal sales enquiries share this table but are private to one team and need no approval, so admins never see or change them.
+const NOT_SALES = "source.is.null,source.not.in.(sales,sales_deleted)";
 const HIERARCHY_KEYS = ["genericProductId", "subcategoryId", "categoryId"];
 
 async function requireHierarchySetting() {
@@ -43,7 +45,7 @@ async function resolveHierarchy({ genericProductId, subcategoryId, categoryId })
     return { ids: { generic_product_id: gp, subcategory_id: sub, category_id: cat } };
 }
 
-const fetchOne = (id) => supabase.from("rfq_enquiries").select(EMBED).eq("id", id).maybeSingle();
+const fetchOne = (id) => supabase.from("rfq_enquiries").select(EMBED).eq("id", id).or(NOT_SALES).maybeSingle();
 
 // GET /api/admin/rfq/settings
 export async function getRfqSettings(req, res) {
@@ -75,12 +77,12 @@ export async function adminListEnquiries(req, res) {
         const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
         const q = safeSearch(req.query.q);
 
-        let query = supabase.from("rfq_enquiries").select(EMBED, { count: "exact" })
+        let query = supabase.from("rfq_enquiries").select(EMBED, { count: "exact" }).or(NOT_SALES)
             .order("created_at", { ascending: status === "pending_review" }); // oldest first in the review queue
         if (status) query = query.eq("status", status);
         if (q) query = query.ilike("product_name", `%${q}%`);
 
-        const countFor = (s) => supabase.from("rfq_enquiries").select("id", { count: "exact", head: true }).eq("status", s);
+        const countFor = (s) => supabase.from("rfq_enquiries").select("id", { count: "exact", head: true }).or(NOT_SALES).eq("status", s);
         const [list, ...counts] = await Promise.all([query.range(offset, offset + limit - 1), ...RFQ_STATUSES.map(countFor)]);
         if (list.error) throw list.error;
 
@@ -138,7 +140,7 @@ export async function adminUpdateEnquiry(req, res) {
         if (b.error) return res.status(b.code).json({ success: false, message: b.error });
         if (!Object.keys(b.update).length) return res.status(400).json({ success: false, message: "Nothing to update." });
 
-        const { error } = await supabase.from("rfq_enquiries").update(b.update).eq("id", id);
+        const { error } = await supabase.from("rfq_enquiries").update(b.update).eq("id", id).or(NOT_SALES);
         if (error) throw error;
         const { data } = await fetchOne(id);
         res.json({ success: true, enquiry: toDto(data, { admin: true }) });
@@ -181,6 +183,7 @@ export async function adminApproveEnquiry(req, res) {
                 published_at: now,
             })
             .eq("id", id)
+            .or(NOT_SALES)
             .in("status", ["pending_review", "rejected"]) // guards against two admins acting at once
             .select("id, buyer_id, product_name")
             .maybeSingle();
@@ -212,6 +215,7 @@ export async function adminRejectEnquiry(req, res) {
                 published_at: null,
             })
             .eq("id", id)
+            .or(NOT_SALES)
             .in("status", ["pending_review", "approved"])
             .select("id, buyer_id, product_name")
             .maybeSingle();
