@@ -598,10 +598,13 @@ export async function placeOrder(req, res) {
     });
 
     {
-        const { data: buyerProfile } = await supabase.from("profiles").select("name, phone").eq("id", buyerId).maybeSingle();
-        if (buyerProfile?.phone) {
+        // The company owner, and the team member who placed the order. One message per phone number.
+        const { data: people } = await supabase.from("profiles").select("name, phone")
+            .in("id", [...new Set([buyerId, req.actor?.id || buyerId])]);
+        const byPhone = new Map((people || []).filter((p) => p.phone).map((p) => [String(p.phone), p]));
+        for (const person of byPhone.values()) {
             void sendOrderUpdateWhatsApp({
-                to: buyerProfile.phone, name: buyerProfile.name,
+                to: person.phone, name: person.name,
                 headline: `Your order #${row.order_number} has been placed successfully.`,
                 detail: row.order_status === "awaiting_payment"
                     ? "Please complete your payment to confirm this order."
