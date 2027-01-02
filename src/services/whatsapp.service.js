@@ -730,6 +730,26 @@ export async function sendSalesChatWhatsApp({ to, name, kind, customer, product,
     return sendWhatsAppText({ to, message, kind: `sales_chat_${kind || "new"}` });
 }
 
+// Seller wallet: kind = "stopped" (listings stopped) | "resumed" (listings live again) | "topup" (money added)
+// balance / amount are ready-made money texts, or null when they should not be shown.
+export async function sendWalletWhatsApp({ to, name, kind, balance, amount, unpaid = false, stillStopped = false, link }) {
+    const added = amount ? `${bold(amount)} has been added to your wallet.` : null;
+    const now = balance ? `Your wallet balance is now ${bold(balance)}.` : null;
+    const topUp = `${unpaid ? "Pay the amount due" : "Top up your wallet"} to start all your listings again:`;
+    const body = kind === "stopped"
+        ? [
+            unpaid ? "Your wallet has an unpaid amount from a previous month." : balance ? `Your wallet balance is ${bold(balance)}.` : "Your wallet balance is too low.",
+            "All your listings are stopped on BBM, and buyers cannot place new orders with you.",
+            "", topUp,
+        ]
+        : kind === "resumed"
+            ? [added, now, "Your listings are showing to buyers again, and you can receive new orders.", "", "Open your wallet:"]
+            : [added, now, stillStopped ? "This is not enough yet, so your listings are still stopped." : null, "", stillStopped ? topUp : "Open your wallet:"];
+    const head = kind === "stopped" ? "YOUR LISTINGS ARE STOPPED" : kind === "resumed" ? "YOUR LISTINGS ARE LIVE AGAIN" : "WALLET TOP-UP RECEIVED";
+    const message = join([bold(head), "", `Hello ${clean(name) || "there"},`, "", ...body, clean(link), "", sign()]);
+    return sendWhatsAppText({ to, message, kind: `wallet_${kind}` });
+}
+
 // Product Q&A: kind = "question" (to seller) | "followup" (buyer wrote again, to seller) | "answer" (to buyer)
 export async function sendProductQaWhatsApp({ to, name, kind, product, brand, from, preview, link }) {
     const head = kind === "answer" ? "THE SELLER REPLIED"

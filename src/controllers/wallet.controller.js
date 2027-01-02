@@ -170,12 +170,12 @@ export async function adminVerifyWalletPayment(req, res) {
         // seller crossed back OUT of blocked, so the flag clears
         // immediately rather than waiting for their next order event.
         const { data: payment } = await supabase
-            .from("wallet_payments").select("seller_id").eq("id", req.params.id).maybeSingle();
+            .from("wallet_payments").select("seller_id, amount").eq("id", req.params.id).maybeSingle();
         if (payment?.seller_id) {
             const { data: sellerProfile } = await supabase
                 .from("seller_profiles").select("user_id").eq("id", payment.seller_id).maybeSingle();
             if (sellerProfile?.user_id) {
-                await notifyIfWalletJustBlocked({ sellerId: payment.seller_id, sellerUserId: sellerProfile.user_id });
+                await notifyIfWalletJustBlocked({ sellerId: payment.seller_id, sellerUserId: sellerProfile.user_id, topUp: payment.amount });
             }
         }
     }

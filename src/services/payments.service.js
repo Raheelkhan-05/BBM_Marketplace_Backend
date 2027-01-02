@@ -341,7 +341,7 @@ async function runEffects(r) {
                 type: "wallet_credited", title: "Credits added",
                 body: `${inr(r.amount_paise)} has been added to your wallet.`, link: "/sell/wallet",
             });
-            await notifyIfWalletJustBlocked({ sellerId: r.seller_id, sellerUserId: r.user_id });
+            await notifyIfWalletJustBlocked({ sellerId: r.seller_id, sellerUserId: r.user_id, topUp: (Number(r.amount_paise) || 0) / 100 });
         });
         return;
     }
