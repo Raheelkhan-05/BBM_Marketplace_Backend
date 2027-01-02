@@ -170,11 +170,27 @@ function batchHistory(items) {
     return [...batches.values()].sort((a, b) => b.batchNo - a.batchNo);
 }
 
-export async function getOverview({ fresh } = {}) {
+const brandKey = (name) => String(name || "").trim().toLowerCase();
+
+// How many waiting products each brand has, biggest first.
+function waitingBrands(queue) {
+    const brands = new Map();
+    for (const it of queue) {
+        const key = brandKey(it.brand);
+        const b = brands.get(key) || { key, name: it.brand?.trim() || "No brand", waiting: 0 };
+        b.waiting++;
+        brands.set(key, b);
+    }
+    return [...brands.values()].sort((a, b) => b.waiting - a.waiting || a.name.localeCompare(b.name));
+}
+
+// skipBrands: brand keys to leave out of the next batch. The next waiting products of other brands take their place.
+export async function getOverview({ fresh, skipBrands = [] } = {}) {
     const { settings, items, queue, releasedToday, remainingToday } = await getState({ fresh });
     const released = items.filter((i) => i.status === "released");
     // When today is used up, show what tomorrow's batch will be.
     const nextSize = Math.min(settings.batchSize, remainingToday || settings.dailyLimit);
+    const skip = new Set(skipBrands);
     return {
         settings,
         googleConnected: isConnected(),
@@ -190,7 +206,8 @@ export async function getOverview({ fresh } = {}) {
         },
         today: { released: releasedToday, remaining: remainingToday },
         daysLeft: Math.ceil(queue.length / Math.min(settings.batchSize, settings.dailyLimit)),
-        nextBatch: queue.slice(0, nextSize),
+        brands: waitingBrands(queue),
+        nextBatch: queue.filter((i) => !skip.has(brandKey(i.brand))).slice(0, nextSize),
         batches: batchHistory(items).slice(0, 30),
     };
 }
@@ -203,14 +220,28 @@ const VIEWS = {
         .sort((a, b) => (b.status === "released") - (a.status === "released") || byNewest(a, b)),
     held: (s) => s.items.filter((i) => i.status === "held").sort((a, b) => a.name.localeCompare(b.name)),
     notlive: (s) => s.items.filter((i) => i.status === "queued" && !i.live).sort((a, b) => a.name.localeCompare(b.name)),
+    all: (s) => ["queue", "released", "held", "notlive"].flatMap((v) => VIEWS[v](s)),
 };
+
+// Letters and digits only, so "80W90", "80w-90" and "80W 90" all find the same product.
+const lettersOnly = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+// Every word must be in the name, brand or address. A pasted page address works too.
+function searchProducts(list, q) {
+    const words = String(q || "").trim().replace(/^(https?:\/\/)?(www\.)?bbm\.business\//i, "")
+        .split(/[^\p{L}\p{N}]+/u).filter(Boolean).slice(0, 20).map(lettersOnly);
+    if (!words.length) return list;
+    return list.filter((i) => {
+        const text = [i.name, i.brand, i.path].map(lettersOnly).join(" ");
+        return words.every((w) => text.includes(w));
+    });
+}
 
 export async function listProducts({ view, q, batch, page = 1, pageSize = 25 }) {
     if (!Object.hasOwn(VIEWS, view)) throw httpError(400, "Unknown list.");
     let list = VIEWS[view](await getState());
     if (batch) list = list.filter((i) => i.batchNo === Number(batch));
-    const words = String(q || "").toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
-    if (words.length) list = list.filter((i) => { const hay = `${i.name} ${i.brand} ${i.slug}`.toLowerCase(); return words.every((w) => hay.includes(w)); });
+    list = searchProducts(list, q);
     // A page past the end (its last product was just released) shows the last page.
     const p = Math.min(Math.max(Number.parseInt(page, 10) || 1, 1), Math.max(Math.ceil(list.length / pageSize), 1));
     return { total: list.length, page: p, pageSize, items: list.slice((p - 1) * pageSize, p * pageSize) };

@@ -27,7 +27,15 @@ const wrap = (fn) => async (req, res) => {
 
 const readIds = (body) => (Array.isArray(body?.ids) ? [...new Set(body.ids.filter(isUuid))].slice(0, 100) : []);
 
-export const overview = wrap((req) => getOverview({ fresh: req.query.fresh === "1" }));
+// ?skipBrands=["cfl","shell"]
+function readBrands(raw) {
+    try {
+        const list = JSON.parse(raw);
+        return Array.isArray(list) ? list.filter((b) => typeof b === "string").slice(0, 500) : [];
+    } catch { return []; }
+}
+
+export const overview = wrap((req) => getOverview({ fresh: req.query.fresh === "1", skipBrands: readBrands(req.query.skipBrands || "[]") }));
 
 export const products = wrap((req) => listProducts({
     view: String(req.query.view || "released"), q: req.query.q, batch: req.query.batch, page: req.query.page,
