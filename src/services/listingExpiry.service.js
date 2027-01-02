@@ -1,12 +1,10 @@
 // services/listingExpiry.service.js
 import { supabaseAdmin } from "../config/supabase.js";
-import { notifyUser, notifySellerSubmissionsChanged } from "./notifications.service.js";
+import { noticeListings, refreshSellerListings } from "./listingNotices.service.js";
 import { publishListingChange } from "./listingRealtime.service.js";
 
 const BATCH = 500;
 const MAX_BATCHES_PER_RUN = 20;
-// Adjust to your real seller listings route.
-const SELLER_LISTINGS_PATH = "/sell/products";
 
 let running = false;
 
@@ -23,24 +21,10 @@ async function notifySellers(rows) {
         bySeller.get(r.out_seller_id).push(r);
     }
     for (const [sellerId, list] of bySeller) {
-        try {
-            // Only tell the seller about listings that were actually live (not ones they had paused).
-            const liveOnes = list.filter((r) => r.out_was_active);
-            if (liveOnes.length) {
-                const one = liveOnes.length === 1;
-                await notifyUser(sellerId, {
-                    type: "listing_expired",
-                    title: one ? "A listing has expired" : `${liveOnes.length} listings have expired`,
-                    message: one
-                        ? `"${liveOnes[0].out_product_name}" has reached the end of its validity and is hidden from buyers. Tap Refresh to take it live again.`
-                        : `${liveOnes.length} of your listings reached the end of their validity and are hidden from buyers. Open My Products to refresh them.`,
-                    link: `${SELLER_LISTINGS_PATH}?filter=expired`,
-                });
-            }
-            await notifySellerSubmissionsChanged(sellerId);
-        } catch (err) {
-            console.error("[listingExpiry] notify failed for seller", sellerId, err?.message || err);
-        }
+        // Only tell the seller about listings that were actually live (not ones they had paused).
+        const liveOnes = list.filter((r) => r.out_was_active);
+        await noticeListings("expired", sellerId, liveOnes.map((r) => ({ id: r.out_id, name: r.out_product_name })));
+        await refreshSellerListings(sellerId);
     }
 }
 

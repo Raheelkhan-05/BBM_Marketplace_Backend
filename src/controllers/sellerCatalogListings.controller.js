@@ -89,7 +89,8 @@ import { supabase, supabaseAdmin } from "../config/supabase.js";
 import {
     isValidValidityHours, resolveValidityHours, computeExpiry, isListingExpired, getListingExpiry,
 } from "../../shared/listingValidity.js";
-import { notifyAdmins, notifyAdminSubmissionsChanged, notifyUser, notifySellerSubmissionsChanged } from "../services/notifications.service.js";
+import { notifyAdmins, notifyAdminSubmissionsChanged, notifySellerSubmissionsChanged } from "../services/notifications.service.js";
+import { noticeListings, refreshSellerListings } from "../services/listingNotices.service.js";
 import { bumpVer, sellerListScope } from "../services/cache.service.js";
 import { slugify } from "../services/slugify.js";
 import { publishListingChange, publishListingRemoved } from "../services/listingRealtime.service.js";
@@ -209,22 +210,11 @@ async function autoSaveSellerDefaults(sellerId, body) {
     }
 }
 
-// Tells a seller their listing is live immediately, without waiting on
-// admin — the product-level counterpart of the "listing_approved"
-// notification admin's approveSellerSubmission fires manually. Same
-// notification type so the frontend doesn't need to special-case it, and
-// the same real-time channel (notifySellerSubmissionsChanged) used
-// everywhere else for live seller-side sync.
-
-async function notifySellerListingLive(sellerId, submissionId, displayName) {
-    if (!sellerId) return;
-    await notifyUser(sellerId, {
-        type: "listing_live_auto", // was "listing_approved" — see badge-exclusion note in notificationTypes.js
-        title: "Your product listing is live",
-        message: `"${displayName}" is an already-approved product on the marketplace, so your listing for it is live immediately.`,
-        link: `/home?highlight=${submissionId}`,
-    });
-    await notifySellerSubmissionsChanged(sellerId);
+// Tells a seller their listing is live immediately, without waiting on admin, and refreshes their open screens.
+// Runs in the background: saving a listing never waits for (or fails because of) a message.
+function notifySellerListingLive(sellerId, submissionId, displayName) {
+    void noticeListings("live", sellerId, [{ id: submissionId, name: displayName }]);
+    void refreshSellerListings(sellerId);
 }
 
 const SUBMISSION_DETAIL_COLUMNS = `*, hs_generic_product_brands ( id, name, brand_name, image, images, brand_not_applicable, deleted_at )`;
@@ -620,7 +610,7 @@ export async function createSubmission(req, res) {
     if (autoApprove) {
         // Product already approved (or just fast-approved from an enquiry) —
         // nothing here BLOCKS admin's attention.
-        await notifySellerListingLive(sellerId, inserted.id, brand.name);
+        notifySellerListingLive(sellerId, inserted.id, brand.name);
 
         // Brand-new product: it's live for buyers right away, but it
         // still has no category/subcategory/generic-product mapping.
@@ -839,7 +829,7 @@ export async function createListingForExistingBrand(req, res) {
     void publishListingChange(result.id);
 
     if (autoApprove) {
-        await notifySellerListingLive(sellerId, result.id, effectiveBrand.name);
+        notifySellerListingLive(sellerId, result.id, effectiveBrand.name);
     } else {
         await notifyAdmins({
             type: "seller_submission",
