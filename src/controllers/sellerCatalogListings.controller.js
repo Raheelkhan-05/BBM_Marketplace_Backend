@@ -86,8 +86,11 @@
 // createSubmission / createListingForExistingBrand now also return
 // review_status on the submission, so the frontend can tell it is live.
 import { supabase, supabaseAdmin } from "../config/supabase.js";
-import { isValidValidityHours, resolveValidityHours, computeExpiry, isListingExpired } from "../../shared/listingValidity.js";
+import {
+    isValidValidityHours, resolveValidityHours, computeExpiry, isListingExpired, getListingExpiry,
+} from "../../shared/listingValidity.js";
 import { notifyAdmins, notifyAdminSubmissionsChanged, notifyUser, notifySellerSubmissionsChanged } from "../services/notifications.service.js";
+import { bumpVer, sellerListScope } from "../services/cache.service.js";
 import { slugify } from "../services/slugify.js";
 import { publishListingChange, publishListingRemoved } from "../services/listingRealtime.service.js";
 import {
@@ -1129,7 +1132,51 @@ export async function deleteSubmission(req, res) {
     res.json({ success: true, message: "Listing deleted." });
 }
 
-// POST /api/seller/catalog/submissions/:id/refresh   body: { validityHours? }
+const CLOCK_COLUMNS = "id, is_active, review_status, deleted_at, validity_hours, valid_from, expires_at, expired_at";
+const clockOf = (r) => ({
+    id: r.id, is_active: r.is_active, validity_hours: r.validity_hours,
+    valid_from: r.valid_from, expires_at: r.expires_at, expired_at: r.expired_at,
+});
+
+// Renews a listing that has NOT expired yet: the new period is added to its current expiry date, so no
+// remaining time is lost and buyers see it without a gap. Paused stays paused.
+// Only allowed while the listing is "Ending soon" (same rule as the seller's page). A renewed listing leaves
+// that window, so periods can't be piled up.
+// The expiry date the seller was looking at must still be the saved one, so a double tap or a second team
+// member never adds a second period.
+// Returns { renewed } | { current } (still live, nothing changed) | { removed } (deleted: never renewed) |
+// null (not ours to handle: expired, not approved or missing, so the normal renewal below decides).
+async function renewEarly({ id, sellerId, hours, seenExpiresAt }) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const { data: cur, error } = await supabaseAdmin
+            .from("seller_product_submissions").select(CLOCK_COLUMNS)
+            .eq("id", id).eq("seller_id", sellerId).maybeSingle();
+        if (error) throw error;
+        if (cur?.deleted_at) return { removed: true }; // the database function would bring it back
+        if (!cur || cur.review_status !== "approved" || !cur.expires_at || isListingExpired(cur)) return null;
+
+        const unchanged = Date.parse(seenExpiresAt) === Date.parse(cur.expires_at);
+        if (!unchanged || !getListingExpiry(cur).expiringSoon) return { current: cur };
+
+        const newHours = hours ?? resolveValidityHours(cur.validity_hours);
+        // Saved only if the expiry date is still the one just read, so two requests can never both add a period.
+        const { data: saved, error: saveErr } = await supabaseAdmin
+            .from("seller_product_submissions")
+            .update({ validity_hours: newHours, expires_at: computeExpiry(Date.parse(cur.expires_at), newHours).toISOString() })
+            .eq("id", id).eq("seller_id", sellerId).eq("review_status", "approved")
+            .eq("expires_at", cur.expires_at).is("expired_at", null).is("deleted_at", null)
+            .select(CLOCK_COLUMNS).maybeSingle();
+        if (saveErr) throw saveErr;
+        if (saved) return { renewed: saved };
+        // it changed in between: read again and decide afresh
+    }
+    throw new Error("listing kept changing while renewing");
+}
+
+// POST /api/seller/catalog/submissions/:id/refresh   body: { validityHours?, expiresAt? }
+//   Expired listing      -> new period counts from now.
+//   Ending soon listing  -> new period counts from its current expiry date.
+//   expiresAt            -> the expiry date the seller was looking at (needed for an early renewal).
 export async function refreshSubmission(req, res) {
     const sellerId = req.sellerId;
     const { id } = req.params;
@@ -1140,6 +1187,29 @@ export async function refreshSubmission(req, res) {
     if (raw !== undefined && raw !== null && raw !== "") {
         if (!isValidValidityHours(raw)) return res.status(400).json({ success: false, message: "Please choose a valid listing validity." });
         hours = Number(raw);
+    }
+
+    try {
+        const early = await renewEarly({ id, sellerId, hours, seenExpiresAt: req.body?.expiresAt });
+        if (early?.removed) return res.status(404).json({ success: false, message: "Listing not found, or it isn't approved yet." });
+        if (early?.current) {
+            return res.status(409).json({
+                success: false, code: "LISTING_ALREADY_LIVE", submission: clockOf(early.current),
+                message: "This listing is already live.",
+            });
+        }
+        if (early?.renewed) {
+            await bumpVer(sellerListScope(sellerId));
+            void publishListingChange(id);
+            void notifySellerSubmissionsChanged(req.user.id); // other team members' screens follow
+            return res.json({
+                success: true, early: true, submission: clockOf(early.renewed),
+                message: "Listing renewed.",
+            });
+        }
+    } catch (e) {
+        console.error("[sellerListings] early renewal failed:", e?.message || e);
+        return res.status(500).json({ success: false, message: "Couldn't refresh this listing. Please try again." });
     }
 
     const { data, error } = await supabaseAdmin.rpc("refresh_listing_validity", {
