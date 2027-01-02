@@ -38,23 +38,32 @@ function availabilityOf(s, moq) {
     return s.stock_quantity != null && Number(s.stock_quantity) < moq ? "OutOfStock" : "InStock"; // no quantity = no limit, as in the cart
 }
 
-// The seller's return policy for Google, or undefined. The texts are the choices in listing_policy_options.
-// Left out on purpose: "manufacturing defects only" (Google would show it as a normal return) and "agreed with the seller".
+// The seller's return policy for Google, or undefined. The texts are the choices in listing_policy_options:
+//   no returns                       -> not permitted
+//   N days, any reason               -> N days; the buyer pays the freight, except for a defective item
+//   N days, manufacturing defects    -> N days, only for defective items, replacement instead of money back.
+//                                       The seller pays for returning those (Refund policy, 4.2).
+//   agreed with the seller           -> undefined: Google has no value for it. It falls back to our general
+//                                       policy page, which Home gives to Google (listPage.service.js).
+const S = "https://schema.org/";
+
 function returnPolicyOf(text) {
-    const t = String(text || "").toLowerCase();
+    const t = String(text || "").trim().toLowerCase();
     const policy = { "@type": "MerchantReturnPolicy", applicableCountry: "IN" };
-    if (/\bnot eligible for return\b/.test(t)) {
-        return { ...policy, returnPolicyCategory: "https://schema.org/MerchantReturnNotPermitted" };
-    }
-    const days = Number(/^(\d+)-day return accepted for any reason\b/.exec(t)?.[1]);
-    if (!days) return undefined;
-    return {
+    if (/\bnot eligible for return\b/.test(t)) return { ...policy, returnPolicyCategory: `${S}MerchantReturnNotPermitted` };
+
+    const [, days, kind] = /^(\d+)-day (return accepted for any reason|replacement for manufacturing defects only)\b/.exec(t) || [];
+    if (!Number(days)) return undefined;
+    const window = {
         ...policy,
-        returnPolicyCategory: "https://schema.org/MerchantReturnFiniteReturnWindow",
-        merchantReturnDays: days,
-        returnMethod: "https://schema.org/ReturnByMail",
-        ...(t.includes("buyer bears return freight") ? { returnFees: "https://schema.org/ReturnFeesCustomerResponsibility" } : {}),
+        returnPolicyCategory: `${S}MerchantReturnFiniteReturnWindow`,
+        merchantReturnDays: Number(days),
+        returnMethod: `${S}ReturnByMail`,
+        itemDefectReturnFees: `${S}FreeReturn`,
     };
+    return kind.startsWith("return")
+        ? { ...window, ...(t.includes("buyer bears return freight") ? { returnFees: `${S}ReturnFeesCustomerResponsibility` } : {}) }
+        : { ...window, itemCondition: `${S}DamagedCondition`, refundType: `${S}ExchangeRefund` };
 }
 
 function offerOf(s) {

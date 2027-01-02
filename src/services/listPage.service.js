@@ -110,6 +110,8 @@ const companyLd = (site) => ({
         },
         {
             "@type": "OnlineBusiness", "@id": `${site}/#marketplace`, url: `${site}/`,
+            // For products without a fixed return policy of their own ("agreed with the seller").
+            hasMerchantReturnPolicy: { "@type": "MerchantReturnPolicy", merchantReturnLink: `${site}/refund-policy` },
             name: "BBM Marketplace", alternateName: "BBM", logo: `${site}/Logo_New.png`,
             description: "Online B2B marketplace in India where businesses compare sellers and buy and sell in wholesale quantities.",
             parentOrganization: { "@id": `${site}/#company` },
