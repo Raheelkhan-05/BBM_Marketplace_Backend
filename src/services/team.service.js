@@ -395,7 +395,7 @@ const RULES = [
     [/^POST .*\/chat.*\/messages$/i, "chat", "Sent a chat message"],
 ];
 
-const SKIP = /\/(read|delivered|typing|upload|seen)$|^\/api\/(auth|team|sales)(\/|$)|^\/api\/chat\/conversations\/direct$|^\/api\/seller\/customers\/:id\/assign$/;
+const SKIP = /\/(read|delivered|typing|upload|seen)$|^\/api\/(auth|team|sales)(\/|$)|^\/api\/chat\/conversations\/direct$|^\/api\/seller\/customers\/:id\/assign$|^\/api\/sales-monitor\/transfer$/;
 
 export function describeRequest(req) {
     const rp = req.route?.path;

@@ -37,6 +37,7 @@ import { cleanCity, cityKey } from "../services/cityName.js";
 import { parseListIds, tagIdsFor } from "../services/salesLists.service.js";
 
 import { syncThreadViews } from "../services/salesThreadSync.service.js";
+import { formerAccess, formerThreads, readOnlyDto, refuseReadOnly } from "../services/salesHandover.service.js";
 
 import {
     BUCKET, GSTIN_RE, getSalesActor, str, safeSearch, cleanGstin, cleanPhone, cleanEmail, round4,
@@ -417,7 +418,10 @@ async function readProduct(b, sellerId) {
 
 // ---- loading -------------------------------------------------------------------------------------------
 
-async function loadThread(req, res) {
+// The one access check of every read and write below: the owner, or somebody added to the thread.
+// A previous owner is refused with 403, except when reading (allowFormer): they get the enquiry as it was at the transfer,
+// with `__former` set, and the caller must not show anything newer than `__former.at`.
+async function loadThread(req, res, { allowFormer = false } = {}) {
     const { actorId, ownerId } = getSalesActor(req);
     const { id } = req.params;
 
@@ -441,7 +445,12 @@ async function loadThread(req, res) {
             if (error) throw error;
             return !!data;
         });
-        if (!member) { fail(res, 404, "Enquiry not found."); return null; }
+        if (!member) {
+            const former = await formerAccess(id, actorId);
+            if (!former) { fail(res, 404, "Enquiry not found."); return null; }
+            if (!allowFormer) { refuseReadOnly(res); return null; }
+            return { ...former.snapshot, __former: former };
+        }
     }
     return row;
 }
@@ -542,6 +551,16 @@ export async function listThreads(req, res) {
         const heatStatus = ["open", "won", "lost", "reminder", "cold"].includes(status) ? status : "";
         const cityF = parseCityFilter(req.query.cities);
         const listIds = parseListIds(req.query.lists);
+        const words = q.replace(/\+91[\s-]*/g, "").split(/\s+/).filter(Boolean).slice(0, 6);
+
+        // enquiries I used to own: read only, shown as they were at the transfer
+        if (req.query.status === "transferred") {
+            const old = await formerThreads({ companyId: ownerId, userId: actorId, words, limit, offset });
+            return res.json({
+                success: true, total: old.total, hasMore: offset + old.rows.length < old.total,
+                items: old.rows.map(({ row, readOnly }) => ({ ...dtoOf(row, { quotesCount: 0 }), shared: false, listIds: [], unread: 0, mentions: 0, readOnly })),
+            });
+        }
 
         const { unread, shared } = await liveState(actorId, ownerId);
         const unreadIds = status === "unread" ? [...unread.keys()].slice(0, UNREAD_IDS_MAX).sort() : [];
@@ -589,7 +608,7 @@ export async function listThreads(req, res) {
                     query = query.is("eff_city_key", null);
                 }
 
-                for (const word of q.replace(/\+91[\s-]*/g, "").split(/\s+/).filter(Boolean).slice(0, 6)) {
+                for (const word of words) {
                     query = query.ilike("sales_search", `%${word}%`);
                 }
 
@@ -601,7 +620,7 @@ export async function listThreads(req, res) {
 
                 const first = offset === 0;
 
-                const [list, all, open, won, lost, rem, cold, heatRes, sharedHeat] = await Promise.all([
+                const [list, all, open, won, lost, rem, cold, heatRes, sharedHeat, former] = await Promise.all([
                     query,
                     first ? count() : null,
                     first ? count().neq("status", "closed") : null,
@@ -611,6 +630,8 @@ export async function listThreads(req, res) {
                     first ? count().eq("sales_kind", KIND_COLD) : null,
                     first ? supabase.rpc("sales_heat_counts", { p_actor: actorId, p_owner: ownerId, p_status: heatStatus }) : null,
                     first ? sharedHeatCounts(shared, heatStatus) : null,
+                    first ? formerThreads({ companyId: ownerId, userId: actorId, limit: 1 })
+                        .catch((e) => { console.error("[sales threads] transferred count failed:", e?.message || e); return null; }) : null,
                 ]);
 
                 if (list.error) throw list.error;
@@ -641,6 +662,7 @@ export async function listThreads(req, res) {
                     out.counts = {
                         all: all?.count || 0, open: open?.count || 0, won: won?.count || 0,
                         lost: lost?.count || 0, reminder: rem?.count || 0, cold: cold?.count || 0,
+                        transferred: former?.total || 0,
                     };
                     const hc = { hot: 0, warm: 0, cold: 0, dead: 0, none: 0 };
                     if (heatRes?.error) console.error("[sales threads] heat counts failed:", heatRes.error.message);
@@ -1203,8 +1225,10 @@ export async function getThread(req, res) {
         res.set("Cache-Control", "no-store");
 
         const { actorId } = getSalesActor(req);
-        const row = await loadThread(req, res);
+        const row = await loadThread(req, res, { allowFormer: true });
         if (!row) return;
+        const former = row.__former || null;
+        const upTo = (query) => (former ? query.lte("created_at", former.at) : query);
 
         const limit = Math.min(
             Math.max(parseInt(req.query.limit, 10) || ENTRY_PAGE, 1),
@@ -1233,24 +1257,24 @@ export async function getThread(req, res) {
         const ver = await getVer(`st:${row.id}`);
 
         const body = await cached(
-            `sth:${row.id}:${ver}:${hashKey([limit, before, beforeId, after])}`,
+            `sth:${row.id}:${ver}:${hashKey([limit, before, beforeId, after, former?.at || ""])}`,
             30,
             async () => {
-                const quotesQ = supabase
+                const quotesQ = upTo(supabase
                     .from("sales_quotes")
                     .select("id", {
                         count: "exact",
                         head: true,
                     })
-                    .eq("enquiry_id", row.id);
+                    .eq("enquiry_id", row.id));
 
                 if (after) {
                     const [list, qc] = await Promise.all([
-                        supabase
+                        upTo(supabase
                             .from("sales_thread_entries")
                             .select("*")
                             .eq("enquiry_id", row.id)
-                            .gte("created_at", after)
+                            .gte("created_at", after))
                             .order("created_at", {
                                 ascending: true,
                             })
@@ -1286,10 +1310,10 @@ export async function getThread(req, res) {
                     };
                 }
 
-                let q = supabase
+                let q = upTo(supabase
                     .from("sales_thread_entries")
                     .select("*")
-                    .eq("enquiry_id", row.id)
+                    .eq("enquiry_id", row.id))
                     .order("created_at", {
                         ascending: false,
                     })
@@ -1330,7 +1354,7 @@ export async function getThread(req, res) {
 
         res.json({
             ...body,
-            thread: { ...body.thread, viewerId: String(actorId), isOwner: String(row.created_by_actor_id) === String(actorId) },
+            thread: { ...body.thread, viewerId: String(actorId), isOwner: !former && String(row.created_by_actor_id) === String(actorId), ...(former ? { readOnly: readOnlyDto(former) } : {}) },
         });
     } catch (e) {
         oops(res, e);

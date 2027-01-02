@@ -12,9 +12,10 @@ import {
 import { syncThreadViews } from "../services/salesThreadSync.service.js";
 import {
     namesOf, participantsOf, ensureParticipants, cleanMentions, afterMessage, markRead,
-    audienceOf, emitParticipantsChanged, notifyAdded, firstName,
+    audienceOf, emitParticipantsChanged, emitToAudience, notifyAdded, firstName,
 } from "../services/salesChat.service.js";
-import { emitToUser } from "../services/realtimeBroadcast.js";
+import { cached, getVer } from "../services/cache.service.js";
+import { creatorsOf, formerAccess, formerThreads, readOnlyDto, refuseReadOnly } from "../services/salesHandover.service.js";
 
 const PAGE = 30, PAGE_MAX = 50, MAX_FILES = 10, MAX_BYTES = 15 * 1024 * 1024, BODY_MAX = 4000;
 const ALLOWED_EXT = new Set(["jpg", "jpeg", "png", "webp", "gif", "heic", "pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "ppt", "pptx", "webm", "ogg", "m4a", "mp3", "wav", "aac"]);
@@ -24,7 +25,9 @@ const oops = (res, e, where) => { console.error(`[sales chat] ${where}:`, e?.mes
 const isoOf = (v) => { const t = Date.parse(v); return Number.isNaN(t) ? null : new Date(t).toISOString(); };
 
 // Resolves the caller + thread, or answers 404 and returns null.
-async function access(req, res) {
+// Somebody who used to own the enquiry gets 403, except where `former` is allowed (reading): then `former` is set and
+// `row` is the enquiry as it was when it was transferred.
+async function access(req, res, { allowFormer = false } = {}) {
     const actorId = String(req.actor?.id || req.user.id);
     const { id } = req.params;
     if (!isUuid(id)) { fail(res, 404, "Enquiry not found."); return null; }
@@ -37,7 +40,12 @@ async function access(req, res) {
         const { data: p, error: pErr } = await db.from("sales_thread_participants").select("user_id")
             .eq("enquiry_id", id).eq("user_id", actorId).maybeSingle();
         if (pErr) throw pErr;
-        if (!p) { fail(res, 404, "Enquiry not found."); return null; }
+        if (!p) {
+            const former = await formerAccess(id, actorId);
+            if (!former) { fail(res, 404, "Enquiry not found."); return null; }
+            if (!allowFormer) { refuseReadOnly(res); return null; }
+            return { actorId, ctx, row: former.snapshot, isAdmin: false, isCreator: false, former };
+        }
     }
     if (!row) { fail(res, 404, "Enquiry not found."); return null; }
     return { actorId, ctx, row, isAdmin: !!ctx.isAdmin, isCreator };
@@ -57,8 +65,8 @@ const threadView = async (row, quotes) => {
 export async function getThread(req, res) {
     try {
         res.set("Cache-Control", "no-store");
-        const a = await access(req, res); if (!a) return;
-        const { row, ctx, actorId, isAdmin, isCreator } = a;
+        const a = await access(req, res, { allowFormer: true }); if (!a) return;
+        const { row, ctx, actorId, isAdmin, isCreator, former } = a;
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || PAGE, 1), PAGE_MAX);
         const before = req.query.before ? isoOf(req.query.before) : null;
         const beforeId = isUuid(req.query.beforeId) ? String(req.query.beforeId) : "";
@@ -67,17 +75,15 @@ export async function getThread(req, res) {
         let q = db.from("sales_thread_entries").select("*").eq("enquiry_id", row.id)
             .order("created_at", { ascending: false }).order("id", { ascending: false }).limit(limit + 1);
         if (before) q = beforeId ? q.or(`created_at.lt.${before},and(created_at.eq.${before},id.lt.${beforeId})`) : q.lt("created_at", before);
+        let quotes = db.from("sales_quotes").select("id", { count: "exact", head: true }).eq("enquiry_id", row.id);
+        if (former) { q = q.lte("created_at", former.at); quotes = quotes.lte("created_at", former.at); }
 
-        const [list, qc, participants] = await Promise.all([
-            q,
-            db.from("sales_quotes").select("id", { count: "exact", head: true }).eq("enquiry_id", row.id),
-            participantsOf(row, ctx),
-        ]);
+        const [list, qc, participants, creators] = await Promise.all([q, quotes, former ? [] : participantsOf(row, ctx), former ? null : creatorsOf([row.id])]);
         if (list.error) throw list.error;
         const data = list.data || [];
         res.json({
             success: true, me: actorId, canManage: isAdmin || isCreator,
-            thread: await threadView(row, qc.count || 0), participants,
+            thread: { ...await threadView(row, qc.count || 0), ...(former ? { readOnly: readOnlyDto(former) } : { firstCreatedByName: creators.get(row.id) || null }) }, participants,
             entries: await hydrateEntries(data.slice(0, limit).reverse()), hasOlder: data.length > limit,
         });
     } catch (e) { oops(res, e, "getThread"); }
@@ -205,7 +211,7 @@ export async function addParticipant(req, res) {
         const entry = await systemLine(row, actorId, by, `${firstName(by)} added ${who} to the chat`);
         await emitParticipantsChanged(row, ctx.companyId, [userId]);
         const audience = await audienceOf(row, ctx.companyId);
-        for (const uid of audience) if (uid !== actorId) emitToUser(uid, "salesChat:message", { threadId: row.id, entry, senderId: actorId, senderName: by, preview: "" });
+        await emitToAudience(audience, ctx.companyId, "salesChat:message", { threadId: row.id, entry, senderId: actorId, senderName: by, preview: "" }, actorId);
 
         notifyAdded({ row, userId, byName: by });
         res.json({ success: true, participants: await participantsOf(row, ctx), entry });
@@ -233,7 +239,7 @@ export async function removeParticipant(req, res) {
         const entry = await systemLine(row, actorId, by, target === actorId ? `${who} left the chat` : `${firstName(by)} removed ${who} from the chat`);
         await emitParticipantsChanged(row, ctx.companyId, [target]);
         const audience = await audienceOf(row, ctx.companyId);
-        for (const uid of audience) if (uid !== actorId) emitToUser(uid, "salesChat:message", { threadId: row.id, entry, senderId: actorId, senderName: by, preview: "" });
+        await emitToAudience(audience, ctx.companyId, "salesChat:message", { threadId: row.id, entry, senderId: actorId, senderName: by, preview: "" }, actorId);
         res.json({ success: true, participants: await participantsOf(row, ctx), entry });
     } catch (e) { oops(res, e, "removeParticipant"); }
 }
@@ -253,6 +259,18 @@ export async function signAttachment(req, res) {
     } catch (e) { oops(res, e, "signAttachment"); }
 }
 
+// Team members who used to be salespeople keep their transferred enquiries, read only. Salespeople have their own page for that.
+const formerCount = async (actorId) => {
+    try {
+        const ver = await getVer(`sa:${actorId}`);
+        return await cached(`stfc:${actorId}:${ver}`, 600, async () => {
+            const ctx = await getTeamContext(actorId);
+            if (!ctx.isMember || ctx.isAdmin) return 0;
+            return (await formerThreads({ companyId: ctx.companyId, userId: actorId, limit: 1 })).total;
+        });
+    } catch (e) { console.error("[sales chat] former count failed:", e?.message || e); return 0; }
+};
+
 // GET /unread -> { total, byThread: { [id]: { unread, mentions } }, threads }
 export async function getUnread(req, res) {
     try {
@@ -266,7 +284,9 @@ export async function getUnread(req, res) {
         const byThread = {};
         let total = 0;
         for (const r of u.data || []) { byThread[r.n_enquiry_id] = { unread: r.n_unread, mentions: r.n_mentions }; total += r.n_unread; }
-        res.json({ success: true, total, byThread, threads: c.count || 0 });
+        let threads = c.count || 0;
+        if (!threads) threads = await formerCount(actorId);   // keeps the Enquiries tab for somebody who only has read-only ones
+        res.json({ success: true, total, byThread, threads });
     } catch (e) { oops(res, e, "getUnread"); }
 }
 
@@ -279,7 +299,9 @@ export async function listInbox(req, res) {
         const { data: mine, error } = await db.from("sales_thread_participants").select("enquiry_id").eq("user_id", actorId).limit(200);
         if (error) throw error;
         const ids = (mine || []).map((m) => m.enquiry_id);
-        if (!ids.length) return res.json({ success: true, items: [] });
+        const old = ctx.isMember && !ctx.isAdmin ? await formerThreads({ companyId: ctx.companyId, userId: actorId, limit: 60 }) : { rows: [] };
+        const oldItems = old.rows.map(({ row, readOnly }) => ({ ...threadDto(row), outcome: row.sales_outcome || null, unread: 0, mentions: 0, readOnly }));
+        if (!ids.length) return res.json({ success: true, items: oldItems });
 
         const [rows, unread] = await Promise.all([
             db.from("rfq_enquiries").select("*").in("id", ids).eq("source", "sales").eq("buyer_id", ctx.companyId)
@@ -291,11 +313,11 @@ export async function listInbox(req, res) {
         const names = await namesOf((rows.data || []).map((r) => r.created_by_actor_id));
         res.json({
             success: true,
-            items: (rows.data || []).map((r) => ({
+            items: [...(rows.data || []).map((r) => ({
                 ...threadDto(r), outcome: r.sales_outcome || null,
                 salespersonName: names.get(String(r.created_by_actor_id))?.name || r.created_by_actor_name || "",
                 unread: un.get(r.id)?.n_unread || 0, mentions: un.get(r.id)?.n_mentions || 0,
-            })),
+            })), ...oldItems],
         });
     } catch (e) { oops(res, e, "listInbox"); }
 }

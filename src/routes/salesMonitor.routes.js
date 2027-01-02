@@ -8,6 +8,9 @@ import {
     listMonitorEnquiries,
     listMonitorOrders,
     deleteMonitorEnquiry,
+    listReceivers,
+    listOwnedEnquiries,
+    transferMonitorEnquiries,
 } from "../controllers/salesMonitorLists.controller.js";
 import {
     adminOverview, adminHistory, createList, updateList, deleteList, createGroup, updateGroup, deleteGroup,
@@ -22,6 +25,11 @@ router.get("/threads/:id", getThreadView);
 // Full-page enquiry and order lists (company admins only).
 router.get("/enquiries", requireSalesMonitorAdmin, listMonitorEnquiries);
 router.get("/orders", requireSalesMonitorAdmin, listMonitorOrders);
+
+// Giving enquiries to another salesperson.
+router.get("/salespeople", requireSalesMonitorAdmin, listReceivers);
+router.get("/owned/:userId", requireSalesMonitorAdmin, listOwnedEnquiries);
+router.post("/transfer", requireSalesMonitorAdmin, authWriteLimiter, transferMonitorEnquiries);
 
 // The company's lists + groups: admins create and change them, everyone in the company uses them.
 router.get("/lists", requireSalesMonitorAdmin, adminOverview);

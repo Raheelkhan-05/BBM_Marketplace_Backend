@@ -12,6 +12,7 @@
 // This file only sends the one-off "you were added to the chat" WhatsApp (notifyAdded).
 import { supabaseAdmin as db } from "../config/supabase.js";
 import { emitToUser } from "./realtimeBroadcast.js";
+import { getIO } from "../socket/io.js";
 import { isUuid } from "./rfqValidation.js";
 import { APP_URL, hydrateEntries, ping } from "./salesThreads.service.js";
 import { syncThreadViews } from "./salesThreadSync.service.js";
@@ -46,6 +47,29 @@ export async function companyAdmins(companyId) {
     if (adminsCache.size > 500) adminsCache.clear();
     adminsCache.set(companyId, { ids: uniq, exp: Date.now() + 60_000 });
     return uniq;
+}
+
+const teamCache = new Map();
+async function teamMemberIds(companyId) {
+    const hit = teamCache.get(companyId);
+    if (hit && hit.exp > Date.now()) return hit.ids;
+    const { data: team } = await db.from("teams").select("id").eq("owner_id", companyId).maybeSingle();
+    const { data } = team ? await db.from("team_members").select("user_id").eq("team_id", team.id) : { data: [] };
+    const ids = (data || []).map((m) => String(m.user_id));
+    if (teamCache.size > 500) teamCache.clear();
+    teamCache.set(companyId, { ids, exp: Date.now() + 60_000 });
+    return ids;
+}
+
+// Sends a live event to the people on a thread and to nobody else. Every team member's socket also sits in the
+// company's room, so members who are not on the thread (a previous owner, for example) are left out by name.
+export async function emitToAudience(audience, companyId, event, payload, exceptId = null) {
+    const people = new Set([...audience].map(String));
+    const outside = (await teamMemberIds(String(companyId))).filter((id) => !people.has(id));
+    if (exceptId) { people.delete(String(exceptId)); outside.push(String(exceptId)); }
+    if (!people.size) return;
+    try { getIO().to([...people].map((id) => `user:${id}`)).except(outside.map((id) => `user:${id}`)).emit(event, payload); }
+    catch (e) { console.error("[sales chat] emit failed:", e?.message || e); }
 }
 
 async function participantIds(enquiryId) {
@@ -89,7 +113,14 @@ export async function participantsOf(row, ctx) {
 export async function ensureParticipants(row, extra = [], addedBy = null) {
     const ids = [...new Set([row.created_by_actor_id, ...extra].filter(Boolean).map(String))];
     const have = new Set(await participantIds(row.id));
-    const missing = ids.filter((i) => !have.has(i));
+    let missing = ids.filter((i) => !have.has(i));
+    if (missing.includes(String(row.created_by_actor_id))) {
+        // The owner is always in the chat, so this row may be from before a transfer: never add the previous owner back.
+        const { data: now } = await db.from("rfq_enquiries").select("created_by_actor_id").eq("id", row.id).maybeSingle();
+        if (now && String(now.created_by_actor_id) !== String(row.created_by_actor_id)) {
+            missing = missing.filter((i) => i !== String(row.created_by_actor_id));
+        }
+    }
     if (missing.length) {
         const { error } = await db.from("sales_thread_participants")
             .upsert(missing.map((user_id) => ({ enquiry_id: row.id, user_id, added_by: addedBy })), { onConflict: "enquiry_id,user_id", ignoreDuplicates: true });
@@ -127,6 +158,7 @@ export async function threadAudience(threadId) {
         .eq("id", threadId).eq("source", "sales").maybeSingle();
     if (!row) return null;
     const audience = await audienceOf(row, row.buyer_id);
+    audience.companyId = String(row.buyer_id);
     if (metaCache.size > 2000) metaCache.clear();
     metaCache.set(threadId, { audience, exp: Date.now() + 30_000 });
     return audience;
@@ -136,7 +168,7 @@ export async function emitParticipantsChanged(row, companyId, extraUsers = []) {
     forgetThread(row.id);
     const audience = await audienceOf(row, companyId);
     extraUsers.forEach((u) => audience.add(String(u)));
-    for (const uid of audience) emitToUser(uid, "salesChat:participants", { threadId: row.id });
+    await emitToAudience(audience, companyId, "salesChat:participants", { threadId: row.id });
 }
 
 // Typing indicators. Client: socket.emit("salesChat:typing", { threadId, typing }).
@@ -157,9 +189,7 @@ export function registerSalesChatSocket(io) {
                 const audience = await threadAudience(threadId);
                 if (!audience || !audience.has(uid) || audience.size < 2) return;
                 const name = firstName((await namesOf([uid])).get(uid)?.name);
-                // .except(): team members share the company room, so the typer's own socket must be excluded explicitly
-                const rooms = [...audience].filter((r) => r !== uid).map((r) => `user:${r}`);
-                if (rooms.length) io.to(rooms).except(`user:${uid}`).emit("salesChat:typing", { threadId, userId: uid, name, typing: on });
+                await emitToAudience(audience, audience.companyId, "salesChat:typing", { threadId, userId: uid, name, typing: on }, uid);
             } catch { /* typing is best effort */ }
         });
     });
@@ -210,7 +240,7 @@ export async function addSystemLine({ row, companyId, actorId, actorName, body }
         await syncThreadViews({ enquiryId: row.id, creatorId: row.created_by_actor_id, userIds: [actorId] });
         const audience = await audienceOf(row, companyId);
         audience.add(String(actorId));
-        for (const uid of audience) emitToUser(uid, "salesChat:message", { threadId: row.id, entry, senderId: actorId, senderName: actorName, preview: "" });
+        await emitToAudience(audience, companyId, "salesChat:message", { threadId: row.id, entry, senderId: actorId, senderName: actorName, preview: "" });
     } catch (e) { console.error("[sales chat] system line failed:", e?.message || e); }
 }
 
@@ -239,5 +269,5 @@ export async function afterMessage({ row, companyId, entry, senderId, senderName
     if (added.some((i) => i !== String(row.created_by_actor_id))) await emitParticipantsChanged(row, companyId);
     const audience = await audienceOf(row, companyId);
     const payload = { threadId: row.id, entry, senderId, senderName, preview };
-    for (const uid of audience) if (uid !== senderId) emitToUser(uid, "salesChat:message", payload);
+    await emitToAudience(audience, companyId, "salesChat:message", payload, senderId);
 }

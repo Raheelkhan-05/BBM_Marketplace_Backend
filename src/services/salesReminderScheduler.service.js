@@ -3,10 +3,12 @@ import { supabaseAdmin as db } from "../config/supabase.js";
 import { notifyUser, emitToUser } from "./realtimeBroadcast.js";
 import { sendWhatsAppText } from "./whatsapp.service.js";
 import { APP_URL } from "./salesThreads.service.js";
+import { isFormerOnly } from "./salesHandover.service.js";
 
 const clean = (v) => String(v || "").replace(/[*\r\n]+/g, " ").trim();
 
 async function deliver(r) {
+    if (await isFormerOnly(r.n_enquiry, r.n_user)) return;   // transferred away: the new owner is reminded instead
     const [{ data: p }, { data: m }] = await Promise.all([
         db.from("profiles").select("name, phone").eq("id", r.n_user).maybeSingle(),
         db.from("team_members").select("role").eq("user_id", r.n_user).maybeSingle(),

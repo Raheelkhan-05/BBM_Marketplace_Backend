@@ -18,6 +18,7 @@ import { parseListIds, tagDefsFor } from "../services/salesLists.service.js";
 import { syncThreadViews } from "../services/salesThreadSync.service.js";
 import { bumpVer } from "../services/cache.service.js";
 import { forgetThread } from "../services/salesChat.service.js";
+import { MOVE_MAX, creatorsOf, moveEnquiries, salespersonCandidates, transfersReady, withOpenCounts } from "../services/salesHandover.service.js";
 
 // Data client. Access is already restricted to company admins and every query is scoped to the company,
 // so the service client is used to make sure RLS never hides teammates' records from the admin.
@@ -106,7 +107,7 @@ export async function requireSalesMonitorAdmin(req, res, next) {
 
         if (!owner && !adminMember) return fail(res, 403, "Only company admins can access the Sales monitor.");
 
-        req.salesMonitor = { companyId: req.user.id, actorId };
+        req.salesMonitor = { companyId: req.user.id, actorId, teamId: ctx?.teamId || null };
         return next();
     } catch (e) {
         console.error("[sales monitor lists] access check failed:", e?.message || e);
@@ -198,11 +199,12 @@ function applyMonitorConditions(query, conditions) {
 // ENQUIRY FILTERS
 // -----------------------------------------------------------------------------
 
-function applyEnquiryCommon(query, { companyId, actorId, search, dates, activityIds = [] }) {
+function applyEnquiryCommon(query, { companyId, actorId, ownedOnly, search, dates, activityIds = [] }) {
     query = query.eq("buyer_id", companyId).eq("source", "sales");
 
     const conditions = [];
-    if (actorId) conditions.push(`or(created_by_actor_id.eq.${actorId},last_updated_by_actor_id.eq.${actorId})`);
+    if (actorId && ownedOnly) query = query.eq("created_by_actor_id", actorId);
+    else if (actorId) conditions.push(`or(created_by_actor_id.eq.${actorId},last_updated_by_actor_id.eq.${actorId})`);
     const dateCondition = dateActivityCondition(dates, activityIds, "last_activity_at");
     if (dateCondition) conditions.push(dateCondition);
 
@@ -279,6 +281,8 @@ async function countOrThrow(query) {
 // GET /api/sales-monitor/enquiries
 //   ?actorId= &q= &status=open|won|lost|reminder|cold &heat=hot|warm|cold|dead|none
 //   &from=YYYY-MM-DD &to=YYYY-MM-DD &limit= &offset=
+//   &owned=1  the person filter means "owned by" only (used while choosing enquiries to transfer)
+//   &ids=1    only { id, ownerId } of everything that matches, for "select all" (up to MOVE_MAX)
 // -----------------------------------------------------------------------------
 
 export async function listMonitorEnquiries(req, res) {
@@ -311,7 +315,16 @@ export async function listMonitorEnquiries(req, res) {
             })
             : [];
 
-        const filters = { companyId: scope.companyId, actorId: actorFilter, search, dates, activityIds };
+        const filters = { companyId: scope.companyId, actorId: actorFilter, ownedOnly: req.query.owned === "1", search, dates, activityIds };
+
+        if (req.query.ids === "1") {
+            let q = db.from("rfq_enquiries").select(withLists("id, created_by_actor_id", listIds), { count: "exact" });
+            q = applyLists(applyEnquiryCommon(q, filters), listIds);
+            const { data, error, count } = await applyHeat(applyEnquiryStatus(q, status, unreadIds), heat)
+                .order("last_message_at", { ascending: false, nullsFirst: false }).order("id", { ascending: true }).range(0, MOVE_MAX - 1);
+            if (error) throw error;
+            return res.json({ success: true, total: count ?? 0, items: (data || []).map((r) => ({ id: r.id, ownerId: r.created_by_actor_id || null })) });
+        }
 
         let listQuery = db.from("rfq_enquiries").select(withLists("*", listIds), { count: "exact" });
         listQuery = applyLists(applyEnquiryCommon(listQuery, filters), listIds);
@@ -392,7 +405,7 @@ export async function listMonitorEnquiries(req, res) {
             actorIds.push(r.created_by_actor_id, r.last_updated_by_actor_id || latest?.author_id);
         }
         const names = await profileNames(actorIds);
-        const tagDefs = await tagDefsFor(ids);
+        const [tagDefs, creators] = await Promise.all([tagDefsFor(ids), creatorsOf(ids)]);
 
         const items = rows.map((r) => {
             const latest = latestByEnquiry.get(r.id);
@@ -428,6 +441,7 @@ export async function listMonitorEnquiries(req, res) {
                 createdAt: r.created_at,
                 createdById: createdId,
                 createdByName: pickName(names.get(createdId), r.created_by_actor_name),
+                firstCreatedByName: creators.get(r.id) || null,   // set once it was transferred; createdBy* is the owner now
                 lastUpdatedById: lastId || null,
                 lastUpdatedByName: pickName(names.get(lastId), r.last_updated_by_actor_name, latest?.author_name),
             };
@@ -440,6 +454,7 @@ export async function listMonitorEnquiries(req, res) {
             hasMore: offset + items.length < (list.count ?? 0),
             counts: { all, open, reminder, cold, won, lost, unread: unreadCount },
             unreadMessages: [...unread.values()].reduce((a, v) => a + v.unread, 0),
+            canTransfer: await transfersReady(),
             heatCounts: { hot: hHot, warm: hWarm, cold: hCold, dead: hDead, none: hNone },
         });
     } catch (e) {
@@ -619,4 +634,73 @@ export async function deleteMonitorEnquiry(req, res) {
         console.error("[sales monitor lists] delete failed:", e?.message || e);
         fail(res, 500, "Couldn't delete the enquiry.");
     }
-}   
+}
+
+// -----------------------------------------------------------------------------
+// TRANSFERRING ENQUIRIES (company owner and team admins only, like everything in this file)
+// -----------------------------------------------------------------------------
+
+// GET /api/sales-monitor/salespeople -> who can receive enquiries, with their number of open ones
+export async function listReceivers(req, res) {
+    try {
+        res.set("Cache-Control", "no-store");
+        const scope = monitorScope(req, res);
+        if (!scope) return;
+        res.json({ success: true, people: await withOpenCounts(scope.companyId, await salespersonCandidates(scope.teamId, null)) });
+    } catch (e) {
+        console.error("[sales monitor lists] receivers failed:", e?.message || e);
+        fail(res, 500, "Couldn't load your salespeople.");
+    }
+}
+
+// GET /api/sales-monitor/owned/:userId -> everything a salesperson owns, short rows, open ones first (up to MOVE_MAX)
+export async function listOwnedEnquiries(req, res) {
+    try {
+        res.set("Cache-Control", "no-store");
+        const scope = monitorScope(req, res);
+        if (!scope) return;
+        const { userId } = req.params;
+        if (!isUuid(userId)) return fail(res, 404, "Member not found.");
+        const { data, error, count } = await db.from("rfq_enquiries")
+            .select("id, customer_name, customer_gstin, product_name, sales_kind, status, sales_outcome, sales_heat, last_activity_at, created_at", { count: "exact" })
+            .eq("source", "sales").eq("buyer_id", scope.companyId).eq("created_by_actor_id", userId)
+            .order("last_activity_at", { ascending: false, nullsFirst: false }).order("id", { ascending: true }).range(0, MOVE_MAX - 1);
+        if (error) throw error;
+        const items = (data || []).map((r) => ({
+            id: r.id, displayName: r.customer_name || r.customer_gstin || "Customer", productName: r.product_name || "",
+            kind: r.sales_kind || "enquiry", heat: r.sales_heat || null, lastActivityAt: r.last_activity_at || r.created_at,
+            state: r.status !== "closed" ? "open" : r.sales_outcome === "won" ? "won" : r.sales_outcome === "lost" ? "lost" : "closed",
+        }));
+        items.sort((a, b) => Number(a.state !== "open") - Number(b.state !== "open"));
+        res.json({ success: true, items, total: count ?? items.length });
+    } catch (e) {
+        console.error("[sales monitor lists] owned enquiries failed:", e?.message || e);
+        fail(res, 500, "Couldn't load the enquiries.");
+    }
+}
+
+// POST /api/sales-monitor/transfer { toId, items: [{ id, ownerId }] }   ownerId = the owner the admin saw
+export async function transferMonitorEnquiries(req, res) {
+    try {
+        const scope = monitorScope(req, res);
+        if (!scope) return;
+        const toId = String(req.body?.toId || "");
+        const raw = Array.isArray(req.body?.items) ? req.body.items : [];
+        if (!isUuid(toId)) return fail(res, 400, "Choose a salesperson.");
+        if (!raw.length) return fail(res, 400, "Select at least one enquiry.");
+        if (raw.length > MOVE_MAX) return fail(res, 400, `You can transfer up to ${MOVE_MAX} enquiries at once.`);
+        if (raw.some((i) => !isUuid(i?.id) || (i.ownerId && !isUuid(i.ownerId)))) return fail(res, 400, "The selection is not valid. Please reload the page.");
+        if (!(await transfersReady())) return fail(res, 503, "Transferring selected enquiries isn't switched on yet.");
+
+        const r = await moveEnquiries({
+            companyId: scope.companyId, teamId: scope.teamId, toId, byId: scope.actorId,
+            items: raw.map((i) => ({ id: String(i.id), ownerId: i.ownerId ? String(i.ownerId) : null })),
+            ip: (req.headers["x-forwarded-for"] || req.ip || "").toString().split(",")[0].trim() || null,
+        });
+        res.json({ success: true, moved: r.moved, skipped: new Set(raw.map((i) => i.id)).size - r.moved.length, toName: r.toName });
+    } catch (e) {
+        if (e?.code === "BAD_RECEIVER") return fail(res, 409, "That person is no longer a salesperson of your team. Choose someone else.");
+        console.error("[sales monitor lists] transfer failed:", e?.message || e);
+        fail(res, 500, "Couldn't transfer the enquiries. Nothing was changed.");
+    }
+}

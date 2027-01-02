@@ -11,7 +11,9 @@ import {
 } from "../services/team.service.js";
 import { getIO } from "../socket/io.js";
 import { isUuid } from "../services/rfqValidation.js";
-import { ownedEnquiryCount, salespersonCandidates, transferEnquiries } from "../services/salesHandover.service.js";
+import {
+    ownedEnquiryCount, salespersonCandidates, transferEnquiries, transfersReady, moveEnquiries, releaseMember, withOpenCounts,
+} from "../services/salesHandover.service.js";
 import { unassignCustomersOf } from "../services/salesSync.service.js";
 
 const AUTH_JWT_SECRET = process.env.AUTH_JWT_SECRET;
@@ -43,14 +45,16 @@ async function handOverEnquiries(req, res, ctx, targetId, { purge }) {
     const { total, open } = await ownedEnquiryCount(ctx.companyId, targetId);
     if (!total) return { ok: true, moved: 0, toId: null };
 
+    const split = await transfersReady();   // true: the admin may share the enquiries between several people
     const candidates = await salespersonCandidates(ctx.teamId, targetId);
     const toId = String(req.body?.transferTo || req.query?.transferTo || "").trim();
 
     if (!toId) {
         res.status(409).json({
-            success: false, code: "TRANSFER_REQUIRED", count: total, openCount: open, candidates,
+            success: false, code: "TRANSFER_REQUIRED", count: total, openCount: open, split,
+            candidates: split ? await withOpenCounts(ctx.companyId, candidates) : candidates,
             message: candidates.length
-                ? `This person owns ${total} enquir${total === 1 ? "y" : "ies"}. Choose a salesperson to take ${total === 1 ? "it" : "them"} over.`
+                ? `This person owns ${total} enquir${total === 1 ? "y" : "ies"}. Choose who takes ${total === 1 ? "it" : "them"} over.`
                 : `This person owns ${total} enquir${total === 1 ? "y" : "ies"}, but there is no other salesperson to take ${total === 1 ? "it" : "them"} over. Invite another salesperson first.`,
         });
         return { ok: false };
@@ -58,6 +62,20 @@ async function handOverEnquiries(req, res, ctx, targetId, { purge }) {
     if (!isUuid(toId) || toId === String(targetId) || !candidates.some((c) => c.userId === toId)) {
         res.status(400).json({ success: false, message: "Choose a salesperson of your team to take over these enquiries." });
         return { ok: false };
+    }
+
+    if (split) {
+        try {
+            const r = await moveEnquiries({
+                companyId: ctx.companyId, teamId: ctx.teamId, fromId: targetId, toId, byId: actorIdOf(req),
+                notifyPrevious: !purge, ip: ipOf(req),   // somebody being removed can't open the app any more
+            });
+            return { ok: true, moved: r.moved.length, toId };
+        } catch (e) {
+            if (e.code !== "BAD_RECEIVER") throw e;
+            res.status(409).json({ success: false, message: "That person is no longer a salesperson of your team. Choose someone else." });
+            return { ok: false };
+        }
     }
 
     const ids = await transferEnquiries({ companyId: ctx.companyId, fromId: targetId, toId, byId: actorIdOf(req), purge });
@@ -68,6 +86,21 @@ async function handOverEnquiries(req, res, ctx, targetId, { purge }) {
         entityType: "member", entityId: targetId, meta: { count: ids.length, from: targetId, to: toId }, ip: ipOf(req),
     });
     return { ok: true, moved: ids.length, toId };
+}
+
+// Hands the enquiries over and then removes the person (role null) or changes their role.
+// The last step happens in the database and is refused while they own an enquiry, so one that arrives in between
+// (or that another admin just gave them) is handed over too, or the admin is asked about it.
+async function handOverAndRelease(req, res, ctx, targetId, role) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+        const handover = await handOverEnquiries(req, res, ctx, targetId, { purge: !role });
+        if (!handover.ok) return false;
+        const r = await releaseMember({ companyId: ctx.companyId, teamId: ctx.teamId, userId: targetId, role });
+        if (r.status === "ok") return true;
+        if (r.status === "missing") { res.status(404).json({ success: false, message: "Member not found." }); return false; }
+    }
+    res.status(409).json({ success: false, message: "New enquiries keep arriving for this person. Please try again in a moment." });
+    return false;
 }
 
 const shapeInvite = (i) => ({
@@ -279,13 +312,17 @@ export async function removeMember(req, res) {
             return res.status(403).json({ success: false, message: "Only the company owner can remove an admin." });
         }
 
-        const handover = await handOverEnquiries(req, res, ctx, targetId, { purge: true });
-        if (!handover.ok) return;
-
         const { data: prof } = await supabaseAdmin.from("profiles").select("name, phone, email").eq("id", targetId).maybeSingle();
 
-        const { error } = await supabaseAdmin.from("team_members").delete().eq("id", row.id);
-        if (error) throw error;
+        let handover = { toId: null };
+        if (await transfersReady()) {
+            if (!(await handOverAndRelease(req, res, ctx, targetId, null))) return;
+        } else {
+            handover = await handOverEnquiries(req, res, ctx, targetId, { purge: true });
+            if (!handover.ok) return;
+            const { error } = await supabaseAdmin.from("team_members").delete().eq("id", row.id);
+            if (error) throw error;
+        }
         invalidateTeamContext(targetId);
         getIO().in(`user:${targetId}`).disconnectSockets(true);
 
@@ -335,13 +372,17 @@ export async function setMemberRole(req, res) {
         if (!row) return res.status(404).json({ success: false, message: "Member not found." });
         if (row.role === role) return res.json({ success: true, role });
 
-        if (row.role === "salesperson" && role !== "salesperson") {
-            const handover = await handOverEnquiries(req, res, ctx, targetId, { purge: false });
-            if (!handover.ok) return;
+        const leavesSales = row.role === "salesperson" && role !== "salesperson";
+        if (leavesSales && await transfersReady()) {
+            if (!(await handOverAndRelease(req, res, ctx, targetId, role))) return;
+        } else {
+            if (leavesSales) {
+                const handover = await handOverEnquiries(req, res, ctx, targetId, { purge: false });
+                if (!handover.ok) return;
+            }
+            const { error } = await supabaseAdmin.from("team_members").update({ role }).eq("id", row.id);
+            if (error) throw error;
         }
-
-        const { error } = await supabaseAdmin.from("team_members").update({ role }).eq("id", row.id);
-        if (error) throw error;
         invalidateTeamContext(targetId);
 
         const { data: prof } = await supabaseAdmin.from("profiles").select("name, email, phone").eq("id", targetId).maybeSingle();
@@ -396,7 +437,11 @@ export async function getMemberHandover(req, res) {
         const [counts, candidates] = await Promise.all([
             ownedEnquiryCount(ctx.companyId, targetId), salespersonCandidates(ctx.teamId, targetId),
         ]);
-        res.json({ success: true, count: counts.total, openCount: counts.open, candidates });
+        const split = await transfersReady();
+        res.json({
+            success: true, count: counts.total, openCount: counts.open, split,
+            candidates: split && counts.total ? await withOpenCounts(ctx.companyId, candidates) : candidates,
+        });
     } catch (e) { serverError(res, e, "getMemberHandover"); }
 }
 

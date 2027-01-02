@@ -8,6 +8,9 @@ import { emitRfqQuotesChanged } from "../services/rfqRealtime.js";
 import { pingCustomersChanged } from "../services/salesSync.service.js";
 import { logActivity } from "../services/team.service.js";
 
+// Sales enquiries (source = 'sales') live in the same table but have their own pages and access rules
+// (salesThreads.controller): only their owner and the people added to them may see or change them.
+const NOT_SALES = "source.is.null,source.not.in.(sales,sales_deleted)";
 const MAX_PENDING = 100;
 const MAX_LIMIT = 50;
 const safeSearch = (q) => String(q || "").replace(/[%_,()\\*]/g, " ").trim().slice(0, 80);
@@ -32,7 +35,7 @@ function ctxOf(req, res) {
 }
 
 const head = (companyId) =>
-    supabase.from("rfq_enquiries").select("id", { count: "exact", head: true }).eq("buyer_id", companyId);
+    supabase.from("rfq_enquiries").select("id", { count: "exact", head: true }).eq("buyer_id", companyId).or(NOT_SALES);
 
 const dto = (row, actorId) => ({
     ...toDto(row, { owner: true }),
@@ -58,7 +61,7 @@ export async function listSalesEnquiries(req, res) {
         const mine = req.query.mine === "1" || req.query.mine === "true";
         const q = safeSearch(req.query.q);
 
-        let query = supabase.from("rfq_enquiries").select("*", { count: "exact" }).eq("buyer_id", companyId);
+        let query = supabase.from("rfq_enquiries").select("*", { count: "exact" }).eq("buyer_id", companyId).or(NOT_SALES);
         if (mine) query = query.eq("posted_by", actorId);
         if (RFQ_STATUSES.includes(req.query.status)) query = query.eq("status", req.query.status);
         if (q) query = query.ilike("product_name", `%${q}%`);
@@ -134,7 +137,7 @@ export async function updateSalesEnquiry(req, res) {
         if (!v.ok) return res.status(400).json({ success: false, message: v.message });
 
         const { data: cur, error: cErr } = await supabase.from("rfq_enquiries").select("id, status")
-            .eq("id", id).eq("buyer_id", companyId).eq("posted_by", actorId).maybeSingle();
+            .eq("id", id).eq("buyer_id", companyId).eq("posted_by", actorId).or(NOT_SALES).maybeSingle();
         if (cErr) throw cErr;
         if (!cur) return res.status(404).json({ success: false, message: "RFQ not found." });
         if (!["pending_review", "rejected"].includes(cur.status)) {
@@ -143,7 +146,7 @@ export async function updateSalesEnquiry(req, res) {
 
         const { data, error } = await supabase.from("rfq_enquiries")
             .update({ ...v.row, status: "pending_review", review_note: null, reviewed_at: null, reviewed_by: null })
-            .eq("id", id).eq("buyer_id", companyId).eq("posted_by", actorId)
+            .eq("id", id).eq("buyer_id", companyId).eq("posted_by", actorId).or(NOT_SALES)
             .in("status", ["pending_review", "rejected"]).select("*").maybeSingle();
         if (error) throw error;
         if (!data) return res.status(409).json({ success: false, message: "This RFQ was just reviewed. Refresh and try again." });
@@ -166,7 +169,7 @@ export async function closeSalesEnquiry(req, res) {
         if (!isUuid(id)) return res.status(404).json({ success: false, message: "RFQ not found." });
 
         const { data, error } = await supabase.from("rfq_enquiries").update({ status: "closed" })
-            .eq("id", id).eq("buyer_id", companyId).eq("posted_by", actorId)
+            .eq("id", id).eq("buyer_id", companyId).eq("posted_by", actorId).or(NOT_SALES)
             .in("status", ["pending_review", "approved"]).select("*").maybeSingle();
         if (error) throw error;
         if (!data) return res.status(409).json({ success: false, message: "This RFQ can't be closed." });
