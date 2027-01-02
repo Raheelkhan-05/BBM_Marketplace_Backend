@@ -37,7 +37,7 @@ export const list = wrap((req) => listProducts({
     onlyLive: req.query.everything !== "1", page: Number(req.query.page) || 1,
 }));
 export const prompt = wrap((req) => getPrompt(needIds(req)));
-export const paste = wrap(async (req) => takeAnswer(String(req.body?.text || "").slice(0, 600_000), await actorOf(req)));
+export const paste = wrap(async (req) => takeAnswer(String(req.body?.text || "").slice(0, 4_000_000), await actorOf(req)));
 export const generate = wrap(async (req) => write(needIds(req), await actorOf(req)));
 export const drafts = wrap((req) => { const ids = readIds(String(req.query.ids || "").split(",")); return listDrafts(ids.length ? ids : null); });
 export const save = wrap(async (req) => saveDraft(needId(req.params.id), req.body || {}, await actorOf(req)));

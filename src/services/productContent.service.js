@@ -86,7 +86,7 @@ async function loadFacts(ids) {
         const state = states.data[p.id];
         if (!state) continue;
         const own = listings.data.filter((l) => l.generic_product_brand_id === p.id);
-        const each = (label, pick) => { const v = [...new Set(own.map(pick).map((x) => String(x ?? "").trim()).filter(Boolean))]; return v.length ? `${label}: ${v.slice(0, 4).join(" / ")}` : ""; };
+        const each = (label, pick) => { const v = [...new Set(own.map(pick).map((x) => String(x ?? "").trim()).filter(Boolean))]; return v.length ? `${label}: ${v.slice(0, 20).join(" / ")}` : ""; };
         const pack = own.find((l) => l.pack_size > 0) || p;
         const unit = own.find((l) => l.unit)?.unit || p.unit;
         const facts = [
@@ -96,7 +96,7 @@ async function loadFacts(ids) {
             state.grade_variant ? `grade: ${state.grade_variant}` : each("grade", (l) => l.grade_variant),
             each("packaging", (l) => l.packaging_type), each("HSN code", (l) => l.hsn_code),
             p.manufacturing_details ? `making: ${p.manufacturing_details}` : "",
-            ...[...new Set(own.flatMap((l) => specsOf(l.specifications)).map((s) => `${s.name}: ${s.value}`))].slice(0, 40).map((s) => `from the seller, ${s}`),
+            ...[...new Set(own.flatMap((l) => specsOf(l.specifications)).map((s) => `${s.name}: ${s.value}`))].map((s) => `from the seller, ${s}`),
         ].filter(Boolean);
         const specifications = specsOf(state.specifications);
         out.set(p.id, {
@@ -150,7 +150,7 @@ export async function takeAnswer(text, actor) {
             product_id: id, updated_by: actor, updated_at: at,
             draft: {
                 at, by: actor, seen: facts.get(id).state, content, suggested: content, why: cleanWhy(p.why),
-                doubts: (Array.isArray(p.doubts) ? p.doubts : []).map((d) => String(d).slice(0, 400)).filter(Boolean).slice(0, 10),
+                doubts: (Array.isArray(p.doubts) ? p.doubts : []).map((d) => String(d).slice(0, 2000)).filter(Boolean).slice(0, 100),
                 use: Object.fromEntries(FIELDS.map((f) => [f, true])), newPlaceOk: false,
             },
         };

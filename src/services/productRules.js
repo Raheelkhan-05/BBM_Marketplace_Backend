@@ -8,8 +8,9 @@ import { CONTACT, FILLER, httpsUrl, parseAnswer, plain, RELATION } from "./brand
 
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 
-// Only what keeps a page readable. There is no wanted number of specifications or search words.
-export const LIMITS = { title: 150, paragraph: 1500, description: 8000, spec_name: 60, spec_value: 400, keyword: 80, meta_title: 60, meta_description: 160, field: 120, node: 60, specs: 100, keywords: 100 };
+// The product decides how long a text is and how many specifications and search words it has. The high numbers here
+// only stop broken input. meta_title and meta_description are what Google has room for.
+export const LIMITS = { title: 150, description: 50_000, spec_name: 120, spec_value: 2000, keyword: 120, meta_title: 60, meta_description: 160, field: 120, node: 60, specs: 1000, keywords: 1000 };
 // Some first titles are long already, and every part of them has to stay.
 export const titleLimit = (old) => Math.max(LIMITS.title, Math.ceil(String(old || "").length * 1.3));
 export const FIELDS = ["title", "description", "specifications", "keywords", "google", "category"];
@@ -47,7 +48,7 @@ export function cleanProduct(input) {
 
 export function cleanWhy(input) {
     const w = input && typeof input === "object" ? input : {};
-    return Object.fromEntries(FIELDS.map((f) => [f, plain(w[f]).slice(0, 600)]));
+    return Object.fromEntries(FIELDS.map((f) => [f, plain(w[f]).slice(0, 2000)]));
 }
 
 // A long reply can stop in the middle. Every product that arrived complete is still used.
@@ -165,8 +166,10 @@ export function checkProduct(c, { now, known, others = [], brands = [], path = n
     if (!c.description) say("error", "description", "The description is empty.");
     long("description", "The description", c.description, LIMITS.description);
     if (c.description) {
-        const words = c.description.split(/\s+/).length;
-        if (words < 40) say("warn", "description", `The description is short (${words} words). Say what it is, what it is used for and how it comes packed.`);
+        // Short is fine, as long as it says something the title does not.
+        const named = tokens(`${c.title} ${now.name} ${now.brand || ""}`);
+        const extra = new Set(tokens(c.description).filter((t) => t.length > 2 && !SMALL.has(t) && !named.some((n) => sameWord(n, t))));
+        if (extra.size < 5) say("warn", "description", "The description says hardly more than the title. Add what a buyer needs to know, even if it is only a line or two.");
         const near = closest(c.description, others);
         if (near && near.share >= 0.7) say("warn", "description", `${Math.round(near.share * 100)}% is the same as "${near.name}". Lead with what is different about this one.`);
         const numbers = strange(c.description, sourced);
@@ -182,7 +185,7 @@ export function checkProduct(c, { now, known, others = [], brands = [], path = n
 
     /* specifications */
     const gone = (now.specifications || []).filter((o) => !c.specifications.some((s) => nodeKey(s.name) === nodeKey(o.name) || tokens(s.value).join(" ") === tokens(o.value).join(" ")));
-    if (gone.length) say("warn", "specifications", `There now, but not in the new list: ${gone.map((s) => `${s.name}: ${s.value}`).join("; ").slice(0, 400)}.`);
+    if (gone.length) say("warn", "specifications", `There now, but not in the new list: ${gone.map((s) => `${s.name}: ${s.value}`).join("; ")}.`);
     if (!c.specifications.length) say("warn", "specifications", "There are no specifications.");
     for (const s of c.specifications) {
         long("specifications", `"${s.name.slice(0, 30)}"`, s.name, LIMITS.spec_name);
@@ -300,22 +303,26 @@ export function buildBatchPrompt({ products, tree, examples = [] }) {
         line("brand", p.brand || "(no brand)"),
         line("place now", p.path ? `${p.path.category} > ${p.path.subcategory} > ${p.path.type}` : "not placed yet"),
         ...p.facts,
-        line("description now", p.description && p.description.replace(/\s+/g, " ").slice(0, 1500)),
+        line("description now", p.description && p.description.replace(/\s+/g, " ")),
         p.specifications.length ? `specifications now: ${p.specifications.map((s) => `${s.name} = ${s.value}`).join("; ")}` : "",
         line("photo", p.image),
     ].filter(Boolean).join("\n"));
 
-    return `You write product details for BBM (www.bbm.business), a B2B wholesale marketplace in India. Readers are business buyers: workshops, factories, dealers, resellers. Do all ${products.length} products below, each with the same care. Do not skip any and do not shorten the last ones.
+    return `You write product details for BBM (www.bbm.business), a B2B wholesale marketplace in India. Readers are business buyers: workshops, factories, dealers, resellers. Do all ${products.length} products below, each with the same care. Do not skip any, and do not get shorter towards the end because the reply is long.
 
 STEP 1. RESEARCH EACH PRODUCT
 Search the web for the exact product: brand, model and size. Look first at the maker's own website, catalogue or technical data sheet (TDS). Then see how Amazon, Flipkart, IndiaMART or Industrybuying list the same kind of product, to learn which details buyers expect and which words they use. Never copy sentences from any of them, and never take a value that belongs to another model, grade or size.
 Our own data below is right. If a page says something else, keep ours and mention it in "doubts".
 
 STEP 2. WRITE
+LENGTH: There is no wanted length or number for anything except meta_title and meta_description. Decide it for each product by itself, from what there is to know about it and what its buyer has to compare:
+- A simple product with few facts (an oil, a grease, a thinner, a tape) may need one or two short paragraphs, a handful of specifications and a few search words.
+- A product with many features (a mobile, a laptop, a power tool, a machine) may need several paragraphs, 20, 40 or more specifications, for example display, processor, memory, storage, battery, cameras, ports, network, size, weight and what is in the box, and many search words.
+Stop when the useful facts are used up. Do not stretch a small product, and do not leave facts out of a big one to keep it short. Do not give the products of this batch the same number of paragraphs, specifications or search words on purpose; when they come out alike, it must be because the products are alike.
 title: Keep every word, number, size, code and colour of the title now. Only make it correct and clear: fix spelling and capitals, write short forms out (MTR = metre, LTR = litre), say what the numbers mean. Example: "Poly-Laminated Paper Sheet - 17X22 Non-Printed" becomes "Poly-Laminated Paper Sheet, 17 x 22 inch, Non-Printed". Add a unit such as inch, cm or mm only if our data, the maker's page or the normal trade size of exactly this product makes it certain. If not, leave the numbers as they are and say so in "doubts". Do not add the brand if it is not there now, and do not put search words into the title.
-description: Plain paragraphs, as many as the product really needs. Say what it is, what it is made of, where and how it is used, which size or grade this one is and who it suits, how it comes packed, and what to check before ordering. General technical knowledge about this type of product is fine; do not turn it into a promise about this brand.
-specifications: Every fact you can confirm, one per line: material, size with unit, thickness, grade, standard, viscosity, colour, pack size, use, storage, shelf life and so on. There is no limit: 6 if only 6 are known, 20 if 20 are known. Never fill a line with a guess, "N/A" or "Standard". "source" is the full address of the page that says it, or empty when it comes from our data.
-keywords: All search words that should lead a buyer to exactly this product: type of product, other names for it, use, grade, size, Indian trade names and common spellings. Example: a rust preventive oil such as Zerust Axxanol 33 should also be found with "rust preventive oil", "anti rust oil", "rust protection oil" and "corrosion preventive oil". Test every word: would a buyer who types it be happy to see this product? If not, leave it out. No other brand names, and no very wide words such as "oil" or "industrial product".
+description: Plain paragraphs, from one short one to as many as the product needs. Take from this list only what matters for this product: what it is, what it is made of, where and how it is used, which size, grade or version this one is and who it suits, its main features, how it comes packed, what to check before ordering. General technical knowledge about this type of product is fine; do not turn it into a promise about this brand.
+specifications: Every fact you can confirm, one per line, and only the kinds of facts that belong to this kind of product (viscosity for an oil, bore and width for a bearing, RAM and battery for a phone). List every one you find: 4 if only 4 are known, 45 if 45 are known. Never fill a line with a guess, "N/A" or "Standard", and never add a line only to make the list longer. "source" is the full address of the page that says it, or empty when it comes from our data.
+keywords: All search words that should lead a buyer to exactly this product, few or many: type of product, other names for it, use, grade, size, Indian trade names and common spellings. Example: a rust preventive oil such as Zerust Axxanol 33 should also be found with "rust preventive oil", "anti rust oil", "rust protection oil" and "corrosion preventive oil". Test every word: would a buyer who types it be happy to see this product? If not, leave it out. No other brand names, and no very wide words such as "oil" or "industrial product".
 meta_title: at most 60 characters, starts with what a buyer types, ends with | BBM.
 meta_description: 120 to 155 characters, what it is and the most important detail, and that wholesale price and minimum order are on BBM.
 
